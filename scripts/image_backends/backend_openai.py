@@ -19,14 +19,16 @@ Configuration keys:
   OPENAI_INPUT_FIDELITY      (optional) high or low for supported GPT image edits
 
 Image editing (image-to-image):
-  When image_gen.py passes reference_image=<path> (single-image CLI only,
-  via --reference-image), this backend calls /v1/images/edits with the source
-  image + the prompt as an edit instruction, instead of /v1/images/generations.
+  When image_gen.py passes reference_image=<path> (via --reference-image or a
+  manifest item's reference_image field), this backend calls /v1/images/edits
+  with the source image + the prompt as an edit instruction, instead of
+  /v1/images/generations.
 
-GIF output (single-image CLI only):
-  --gif-frames N (2-16) enables GIF generation or reference-image editing on
-  gpt-image-2.6-* and later 2.x minors. --gif-frame-ms MS sets a positive frame
-  duration (default 200 ms). Candidate sheets (columns x rows, measured
+GIF output:
+  gif_frames=N (2-16, via --gif-frames or a manifest item's gif_frames field)
+  enables GIF generation or reference-image editing on gpt-image-2.6-* and
+  later 2.x minors. gif_frame_ms=MS sets a positive frame duration (default
+  200 ms). Candidate sheets (columns x rows, measured
   2026-11-08): N=2-8: 2x4 or 4x2; N=9: 3x3; N=10-12: 3x4, 4x3, or 4x4;
   N=13-16: 4x4. Fit the requested ratio per grid and choose the largest frame
   by area: width <= floor(3840/columns), height <= floor(3840/rows), pixels
@@ -79,7 +81,9 @@ from image_backends.backend_common import (
     parse_aspect_ratio,
     resolve_output_path,
     retry_delay,
+    safe_print,
     save_image_bytes,
+    validate_reference_image,
 )
 
 
@@ -205,9 +209,11 @@ GPT_IMAGE_INPUT_FIDELITY_VALUES = {"high", "low"}
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 
 # Signals to image_gen.py that this backend can accept a reference_image
-# (image-to-image edit via /v1/images/edits). Other backends omit this marker.
+# (image-to-image edit via /v1/images/edits), animated GIF options, and
+# per-request background settings. Other backends omit unsupported markers.
 SUPPORTS_REFERENCE_IMAGE = True
 SUPPORTS_GIF = True
+SUPPORTS_BACKGROUND = True
 
 
 def _field(value, name: str):
@@ -387,9 +393,28 @@ def _read_env_int(name: str, minimum: int, maximum: int) -> int | None:
     return parsed
 
 
+def _normalize_background(background: str | None) -> str | None:
+    """Validate and normalize an explicit per-request background override."""
+    if background is None:
+        return None
+    if not isinstance(background, str) or not background.strip():
+        raise ValueError(
+            f"Invalid background={background!r}. "
+            f"Expected one of: {', '.join(sorted(GPT_IMAGE_BACKGROUNDS))}."
+        )
+    normalized = background.strip().lower()
+    if normalized not in GPT_IMAGE_BACKGROUNDS:
+        raise ValueError(
+            f"Invalid background={background!r}. "
+            f"Expected one of: {', '.join(sorted(GPT_IMAGE_BACKGROUNDS))}."
+        )
+    return normalized
+
+
 def _gpt_image_options(model: str, gif_frames: int | None = None,
-                       gif_frame_ms: int | None = None) -> tuple[dict, str]:
-    """Read optional GPT Image request parameters from environment."""
+                       gif_frame_ms: int | None = None,
+                       background: str | None = None) -> tuple[dict, str]:
+    """Read optional GPT Image request parameters from arguments and environment."""
     if gif_frames is not None:
         configured_format = os.environ.get("OPENAI_OUTPUT_FORMAT")
         if configured_format is not None and configured_format.strip().lower() != "gif":
@@ -418,13 +443,22 @@ def _gpt_image_options(model: str, gif_frames: int | None = None,
             )
         options["output_compression"] = output_compression
 
-    background = _read_env_choice("OPENAI_BACKGROUND", GPT_IMAGE_BACKGROUNDS)
-    if background:
-        if background == "transparent" and output_format == "jpeg":
+    resolved_background = (
+        _normalize_background(background)
+        if background is not None
+        else _read_env_choice("OPENAI_BACKGROUND", GPT_IMAGE_BACKGROUNDS)
+    )
+    if resolved_background:
+        if resolved_background == "transparent" and output_format == "jpeg":
+            if background is not None:
+                raise ValueError(
+                    "background='transparent' requires PNG, WebP, or GIF output "
+                    "(OPENAI_OUTPUT_FORMAT cannot be jpeg)."
+                )
             raise ValueError(
                 "OPENAI_BACKGROUND=transparent requires OPENAI_OUTPUT_FORMAT=png or webp, not jpeg."
             )
-        options["background"] = background
+        options["background"] = resolved_background
 
     moderation = _read_env_choice("OPENAI_MODERATION", GPT_IMAGE_MODERATION_VALUES)
     if moderation:
@@ -528,8 +562,16 @@ def _validate_request_options(
     editing: bool,
     gif_frames: int | None = None,
     gif_frame_ms: int | None = None,
+    background: str | None = None,
 ) -> None:
     """Validate local model options before entering the retry loop."""
+    if background is not None:
+        normalized_bg = _normalize_background(background)
+        if not _is_gpt_image_model(model):
+            raise ValueError(
+                f"{model} does not support background={normalized_bg!r}. "
+                "Only GPT Image models support background."
+            )
     if gif_frame_ms is not None:
         if gif_frames is None:
             raise ValueError("gif_frame_ms requires gif_frames (--gif-frames).")
@@ -549,13 +591,106 @@ def _validate_request_options(
     if not (editing and _is_dall_e_2(model)):
         _read_quality(image_size, model)
     if _is_gpt_image_model(model):
-        _gpt_image_options(model, gif_frames, gif_frame_ms)
+        _gpt_image_options(model, gif_frames, gif_frame_ms, background=background)
     if editing:
         _read_input_fidelity(model)
     _apply_response_format({}, model)
 
 
-def _post_image_generation(api_key: str, base_url: str | None, request: dict) -> dict:
+def _extract_request_id(response) -> str | None:
+    """Read the x-request-id HTTP response header when present."""
+    headers = getattr(response, "headers", None)
+    if not headers or not hasattr(headers, "items"):
+        return None
+    for key, value in headers.items():
+        if isinstance(key, str) and key.lower() == "x-request-id":
+            if isinstance(value, str):
+                cleaned = " ".join(value.split())
+                return cleaned or None
+            return None
+    return None
+
+
+def _int_field(value, name: str) -> int | None:
+    """Read an integer response field, rejecting booleans and non-integers."""
+    raw = _field(value, name)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    return raw
+
+
+def _format_usage(usage) -> str | None:
+    """Format OpenAI image token usage when integer fields are present."""
+    if usage is None:
+        return None
+    details = _field(usage, "input_tokens_details")
+    text_in = _int_field(details, "text_tokens") if details is not None else None
+    image_in = _int_field(details, "image_tokens") if details is not None else None
+    input_tokens = _int_field(usage, "input_tokens")
+    output_tokens = _int_field(usage, "output_tokens")
+    total_tokens = _int_field(usage, "total_tokens")
+    parts: list[str] = []
+    if text_in is not None:
+        parts.append(f"text_in={text_in}")
+    if image_in is not None:
+        parts.append(f"image_in={image_in}")
+    has_input = bool(parts)
+    if not has_input and input_tokens is not None:
+        parts.append(f"in={input_tokens}")
+        has_input = True
+    if output_tokens is not None:
+        parts.append(f"out={output_tokens}")
+    if not has_input and total_tokens is not None:
+        parts.append(f"total={total_tokens}")
+    return ", ".join(parts) if parts else None
+
+
+def _print_response_diagnostics(resp, request_id: str | None) -> None:
+    """Print request ID and token usage when returned by the server."""
+    if request_id:
+        safe_print(f"  Request ID:   {request_id}")
+    usage_line = _format_usage(_field(resp, "usage") if resp is not None else None)
+    if usage_line:
+        safe_print(f"  Usage:        {usage_line}")
+
+
+def _with_request_id(message: str, request_id: str | None) -> RuntimeError:
+    """Build a RuntimeError carrying request_id without altering classification."""
+    if not request_id:
+        return RuntimeError(message)
+    err = RuntimeError(f"{message} [request_id={request_id}]")
+    err.request_id = request_id
+    err._classification_text = message
+    return err
+
+
+def _openai_http_error(response, label: str) -> RuntimeError:
+    """Build an HTTP RuntimeError preserving status classification and request ID."""
+    error = http_error(response, label)
+    request_id = _extract_request_id(response)
+    if not request_id:
+        return error
+    raw_msg = str(error)
+    marker = f"({response.status_code}):"
+    if marker in raw_msg:
+        head, tail = raw_msg.split(marker, 1)
+        tail_clean = tail.strip()
+        if tail_clean:
+            msg = f"{head}{marker} [request_id={request_id}] {tail_clean}"
+        else:
+            msg = f"{head}{marker} [request_id={request_id}]"
+    else:
+        msg = f"{raw_msg} [request_id={request_id}]"
+    enriched = RuntimeError(msg)
+    enriched.retry_after = getattr(error, "retry_after", None)
+    enriched.request_id = request_id
+    enriched._classification_text = raw_msg
+    return enriched
+
+
+def _post_image_generation(
+    api_key: str, base_url: str | None, request: dict
+) -> tuple[dict, str | None]:
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -567,15 +702,19 @@ def _post_image_generation(api_key: str, base_url: str | None, request: dict) ->
         timeout=300,
     )
     if not response.ok:
-        raise http_error(response, "OpenAI image generation")
+        raise _openai_http_error(response, "OpenAI image generation")
+    request_id = _extract_request_id(response)
     try:
-        return response.json()
+        return response.json(), request_id
     except ValueError as exc:
-        raise RuntimeError("OpenAI image generation returned invalid JSON.") from exc
+        raise _with_request_id(
+            "OpenAI image generation returned invalid JSON.", request_id
+        ) from exc
 
 
-def _post_image_edit(api_key: str, base_url: str | None,
-                     data: dict, image_path: str) -> dict:
+def _post_image_edit(
+    api_key: str, base_url: str | None, data: dict, image_path: str
+) -> tuple[dict, str | None]:
     headers = {"Authorization": f"Bearer {api_key}"}
     # GPT Image models take the image list field 'image[]'; dall-e-2 and other
     # OpenAI-compatible edit models use the singular 'image'.
@@ -593,11 +732,14 @@ def _post_image_edit(api_key: str, base_url: str | None,
             timeout=300,
         )
     if not response.ok:
-        raise http_error(response, "OpenAI image edit")
+        raise _openai_http_error(response, "OpenAI image edit")
+    request_id = _extract_request_id(response)
     try:
-        return response.json()
+        return response.json(), request_id
     except ValueError as exc:
-        raise RuntimeError("OpenAI image edit returned invalid JSON.") from exc
+        raise _with_request_id(
+            "OpenAI image edit returned invalid JSON.", request_id
+        ) from exc
 
 
 # ╔══════════════════════════════════════════════════════════════════╗
@@ -608,7 +750,8 @@ def _generate_image(api_key: str, prompt: str,
                     aspect_ratio: str = "1:1", image_size: str = "1K",
                     output_dir: str = None, filename: str = None,
                     model: str = DEFAULT_MODEL, base_url: str = None,
-                    gif_frames: int | None = None, gif_frame_ms: int | None = None) -> str:
+                    gif_frames: int | None = None, gif_frame_ms: int | None = None,
+                    background: str | None = None) -> str:
     """
     Image generation via OpenAI-compatible API.
 
@@ -634,7 +777,9 @@ def _generate_image(api_key: str, prompt: str,
     if quality is not None:
         request["quality"] = quality
     if _is_gpt_image_model(model):
-        gpt_options, output_ext = _gpt_image_options(model, gif_frames, gif_frame_ms)
+        gpt_options, output_ext = _gpt_image_options(
+            model, gif_frames, gif_frame_ms, background=background
+        )
         request.update(gpt_options)
     _apply_response_format(request, model)
 
@@ -685,13 +830,14 @@ def _generate_image(api_key: str, prompt: str,
     hb_thread.start()
 
     try:
-        resp = _post_image_generation(api_key, base_url, request)
+        resp, request_id = _post_image_generation(api_key, base_url, request)
     finally:
         heartbeat_stop.set()
         hb_thread.join(timeout=1)
 
     elapsed = time.time() - start_time
     print(f"\n  [DONE] Image generated ({elapsed:.1f}s)")
+    _print_response_diagnostics(resp, request_id)
 
     data = _field(resp, "data") if resp is not None else None
     if data:
@@ -708,14 +854,18 @@ def _generate_image(api_key: str, prompt: str,
         if image_url:
             return download_image(image_url, path)
 
-    raise RuntimeError("No image was generated. The server may have refused the request.")
+    raise _with_request_id(
+        "No image was generated. The server may have refused the request.",
+        request_id,
+    )
 
 
 def _edit_image(api_key: str, prompt: str, reference_image: str,
                 aspect_ratio: str = "1:1", image_size: str = "1K",
                 output_dir: str = None, filename: str = None,
                 model: str = DEFAULT_MODEL, base_url: str = None,
-                gif_frames: int | None = None, gif_frame_ms: int | None = None) -> str:
+                gif_frames: int | None = None, gif_frame_ms: int | None = None,
+                background: str | None = None) -> str:
     """
     Image-to-image edit via the OpenAI-compatible /v1/images/edits endpoint.
 
@@ -739,7 +889,9 @@ def _edit_image(api_key: str, prompt: str, reference_image: str,
     if quality is not None:
         request["quality"] = quality
     if _is_gpt_image_model(model):
-        gpt_options, output_ext = _gpt_image_options(model, gif_frames, gif_frame_ms)
+        gpt_options, output_ext = _gpt_image_options(
+            model, gif_frames, gif_frame_ms, background=background
+        )
         request.update(gpt_options)
     input_fidelity = _read_input_fidelity(model)
     if input_fidelity is not None:
@@ -796,13 +948,14 @@ def _edit_image(api_key: str, prompt: str, reference_image: str,
     hb_thread.start()
 
     try:
-        resp = _post_image_edit(api_key, base_url, request, reference_image)
+        resp, request_id = _post_image_edit(api_key, base_url, request, reference_image)
     finally:
         heartbeat_stop.set()
         hb_thread.join(timeout=1)
 
     elapsed = time.time() - start_time
     print(f"\n  [DONE] Image edited ({elapsed:.1f}s)")
+    _print_response_diagnostics(resp, request_id)
 
     data = _field(resp, "data") if resp is not None else None
     if data:
@@ -818,7 +971,10 @@ def _edit_image(api_key: str, prompt: str, reference_image: str,
         if image_url:
             return download_image(image_url, path)
 
-    raise RuntimeError("No image was returned. The server may have refused the edit request.")
+    raise _with_request_id(
+        "No image was returned. The server may have refused the edit request.",
+        request_id,
+    )
 
 
 # ╔══════════════════════════════════════════════════════════════════╗
@@ -830,7 +986,8 @@ def generate(prompt: str,
              output_dir: str = None, filename: str = None,
              model: str = None, max_retries: int = MAX_RETRIES,
              reference_image: str = None,
-             gif_frames: int | None = None, gif_frame_ms: int | None = None) -> str:
+             gif_frames: int | None = None, gif_frame_ms: int | None = None,
+             background: str | None = None) -> str:
     """
     OpenAI-compatible image generation (or image-to-image edit) with retry.
 
@@ -852,6 +1009,8 @@ def generate(prompt: str,
             /v1/images/generations.
         gif_frames: Optional GIF frame count (2-16); requires GPT Image 2.6+.
         gif_frame_ms: Optional positive frame duration in ms (API default 200).
+        background: Optional per-request background override (auto, opaque,
+            or transparent); overrides OPENAI_BACKGROUND for this call.
 
     Returns:
         Path of the saved image file
@@ -870,7 +1029,10 @@ def generate(prompt: str,
         editing=reference_image is not None,
         gif_frames=gif_frames,
         gif_frame_ms=gif_frame_ms,
+        background=background,
     )
+    if reference_image is not None:
+        validate_reference_image(reference_image)
 
     api_key = os.environ.get("OPENAI_API_KEY")
     base_url = os.environ.get("OPENAI_BASE_URL")
@@ -885,10 +1047,12 @@ def generate(prompt: str,
             if reference_image is not None:
                 return _edit_image(api_key, prompt, reference_image,
                                    aspect_ratio, image_size, output_dir,
-                                   filename, model, base_url, gif_frames, gif_frame_ms)
+                                   filename, model, base_url, gif_frames,
+                                   gif_frame_ms, background)
             return _generate_image(api_key, prompt,
                                    aspect_ratio, image_size, output_dir,
-                                   filename, model, base_url, gif_frames, gif_frame_ms)
+                                   filename, model, base_url, gif_frames,
+                                   gif_frame_ms, background)
         except Exception as e:
             last_error = e
             if is_permanent_error(e):
@@ -900,8 +1064,10 @@ def generate(prompt: str,
                 time.sleep(delay)
             elif attempt < max_retries:
                 delay = retry_delay(attempt, rate_limited=False, exc=e)
-                print(f"\n  [WARN] Error (attempt {attempt + 1}/{max_retries + 1}): {e}. "
-                      f"Retrying in {delay}s...")
+                safe_print(
+                    f"\n  [WARN] Error (attempt {attempt + 1}/{max_retries + 1}): {e}. "
+                    f"Retrying in {delay}s..."
+                )
                 time.sleep(delay)
             else:
                 break

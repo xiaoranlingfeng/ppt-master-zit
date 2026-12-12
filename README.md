@@ -2,7 +2,7 @@
 
 > Former names 曾用名: `ppt-master-qwen-image-2-1` · `ppt-master-zit` — renamed 2026-10-13; the fork is defined by its local ComfyUI backend, not by any single model.
 
-> **Upstream lock 上游锁定**: this fork is rebased onto official ppt-master **v6.10.0** + post-release server fix `63a03673` (MIT, Hugo He). Fork releases are tagged `v<upstream>-comfyui.<n>` (`v6.7.0-comfyui.1` shipped the MOSS + interview-gate baseline, `v6.7.0-comfyui.2` the manifest-resume + rendered-output gate, `v6.10.0-comfyui.1` rebased onto v6.10.0; the current build is `v6.10.0-comfyui.2` with upstream `63a03673` sync and end-to-end performance optimizations); pin those tags instead of `main` if you need a stable point. A GitHub Actions `smoke` workflow runs the GPU-free unit tests (backend, export regressions, manifest resume, detached-server checks) on every push.
+> **Upstream lock 上游锁定**: this fork is rebased onto official ppt-master **v6.11.0** + post-release fixes `f266a329` (MIT, Hugo He). Fork releases are tagged `v<upstream>-comfyui.<n>` (`v6.7.0-comfyui.1` shipped the MOSS + interview-gate baseline, `v6.7.0-comfyui.2` the manifest-resume + rendered-output gate, `v6.10.0-comfyui.1`/`.2` rebased onto v6.10.0 + `63a03673` with end-to-end performance optimizations; the current build is `v6.11.0-comfyui.1` with upstream v6.11.0 + `f266a329` sync); pin those tags instead of `main` if you need a stable point. A GitHub Actions `smoke` workflow runs the GPU-free unit tests (backend, export regressions, manifest resume, upstream manifest/slicing/animation/detached-server checks) on every push.
 
 [English](#english) · [中文](#中文)
 
@@ -12,7 +12,7 @@
 
 ## English
 
-**PPT Master + local ComfyUI image backend.** This is a personal-machine fork of [ppt-master](https://github.com/hugohe3/ppt-master) (v6.10.0, MIT, Copyright © 2025-2026 Hugo He). The entire editable-PPTX generation workflow is identical to upstream; the one difference is that **AI slide imagery defaults to your local ComfyUI running the Qwen-Image-2.1 text-to-image workflow — no API key, no cost, nothing leaves your machine.** Two more local workflows are selectable per deck: MOSS-Image SFT for literal, layout-steerable art, and the legacy "zit基础" (Z-Image Turbo) for speed.
+**PPT Master + local ComfyUI image backend.** This is a personal-machine fork of [ppt-master](https://github.com/hugohe3/ppt-master) (v6.11.0 + `f266a329`, MIT, Copyright © 2025-2026 Hugo He). The entire editable-PPTX generation workflow is identical to upstream; the one difference is that **AI slide imagery defaults to your local ComfyUI running the Qwen-Image-2.1 text-to-image workflow — no API key, no cost, nothing leaves your machine.** Two more local workflows are selectable per deck: MOSS-Image SFT for literal, layout-steerable art, and the legacy "zit基础" (Z-Image Turbo) for speed.
 
 ### What differs from upstream
 
@@ -35,13 +35,13 @@ New / modified files:
 - `workflows/interview-gate.md` — the per-decision interview gate (D0–D9): outline, page count, per-page content, transitions, per-element animation, image usage + local model, playback and deliverables are each confirmed with the user before the existing gates; D5 carries the model choice and the `1K`/`2K` cost rule, so the model is asked once and never re-opened at image time
 - Rendered-output verification gate (`workflows/generate-pptx.md`) — after export, convert to PDF (`soffice`, headless) and read **every** page image (`pymupdf`) before claiming a deck is done; the checklist names the four failure classes the SVG checker cannot see
 - PPTX bullet fixes (`scripts/svg_to_pptx/`) — generated prose no longer inherits the slide master's `bodyStyle` bullet: every paragraph writes an explicit `buNone` + zeroed indent, the master's default bullets are cleared, and the scope now covers `object` slots and plain text boxes, not just `body`/`subtitle`
-- Manifest resume (`scripts/image_gen.py`) — a prompt+size+model signature sidecar (`.image_gen_state.json`) survives pipeline rewrites of `image_prompts.json`, so editing one prompt no longer re-renders the whole deck; `--force` still regenerates everything
+- Manifest resume (`scripts/image_gen.py`) — a prompt+size+model+background+reference_image+gif signature sidecar (`.image_gen_state.json`, including upstream reference producer propagation) survives pipeline rewrites of `image_prompts.json`, so editing one prompt no longer re-renders the whole deck; `--force` still regenerates everything, and the local GPU sliding-window pipeline respects `reference_image` DAG ordering and failure cascading
 - `scripts/prompt_audit.py` + manifest — maintainer-only, read-only budget lint for the agent-facing Markdown corpus (needs `tiktoken` and a repo-shaped checkout; never loaded during generation)
 - `references/qwen-image-2-1-prompting.md` + `templates/qwen_prompt_skeletons.md` — the official-case prompting manual (decision flow, layered skeleton, text-locked / edit / multi-ref / storyboard recipes, alpha verification discipline) and its five fill-in skeletons, distilled from modelscope.cn/posts/436932
 - `scripts/test_backend_comfyui_smoke.py`, `test_export_regressions.py`, `test_manifest_resume.py` + `.github/workflows/smoke.yml` — GPU-free unit tests (dimension resolution, placeholder injection, backend registry, sampler-override warnings, inherited bullets, manifest resume) run on every push to `scripts/`
 - `.env.example` / `.gitignore` / `README.md` — local config docs; personal `.env` is never committed
 
-Everything else matches upstream v6.10.0 (including glyph-accurate text measurement, native chart/table mirroring, the v6.7.1–v6.7.3 live-preview and Edit-Native fixes, v6.8.0 chart patching and any-W:H ratios, v6.9.0 Image-to-PPTX OCR/layer tooling and GIF frames, and v6.10.0 Git-ignored `templates/local` workspaces with automatic migration), plus the four local export fixes behind the rendered-output gate: explicit `buNone` on generated prose, cleared Master `bodyStyle` bullets, bullet scope extended past `body`/`subtitle`, and the multiline-carrier contract.
+Everything else matches upstream v6.11.0 + post-release fixes `f266a329` (including glyph-accurate text measurement with `\u00a0` preservation, native chart/table mirroring with `style.body_fill`/`band_fill` parity & cardinal labels, v6.10.1 concurrent `import-sources` file locking & Pixabay key redaction, v6.11.0 per-item `background`/`reference_image` DAG/`gif_frames` manifests, Gemini Nano Banana 3, native-alpha sheet gutter snapping & soft-glow preservation, sparse `animation_config` & `trigger_shape` checks, Windows UTF-8/BOM/mirror path fixes, and Git-ignored `templates/local` workspaces), plus the four local export fixes behind the rendered-output gate: explicit `buNone` on generated prose, cleared Master `bodyStyle` bullets, bullet scope extended past `body`/`subtitle`, and the multiline-carrier contract.
 
 ### Quick start
 
@@ -112,7 +112,7 @@ MIT — upstream copyright belongs to [Hugo He](https://github.com/hugohe3/ppt-m
 
 ## 中文
 
-**PPT Master + 本机 ComfyUI 配图后端** — 这是 [ppt-master](https://github.com/hugohe3/ppt-master) (v6.10.0, MIT, Copyright © 2025-2026 Hugo He) 的本机定制分支：整套可编辑 PPTX 生成工作流与官方一致，唯一区别是 **AI 配图默认走本机 ComfyUI 的 Qwen-Image-2.1 文生图工作流，不需要任何 API Key**。另外两套本机工作流可按 deck 切换：MOSS-Image SFT 擅长字面构图与版式可控，旧「zit基础」（Z-Image Turbo）主打速度。
+**PPT Master + 本机 ComfyUI 配图后端** — 这是 [ppt-master](https://github.com/hugohe3/ppt-master) (v6.11.0 + `f266a329`, MIT, Copyright © 2025-2026 Hugo He) 的本机定制分支：整套可编辑 PPTX 生成工作流与官方一致，唯一区别是 **AI 配图默认走本机 ComfyUI 的 Qwen-Image-2.1 文生图工作流，不需要任何 API Key**。另外两套本机工作流可按 deck 切换：MOSS-Image SFT 擅长字面构图与版式可控，旧「zit基础」（Z-Image Turbo）主打速度。
 
 ### 与上游的差异
 
@@ -135,13 +135,13 @@ MIT — upstream copyright belongs to [Hugo He](https://github.com/hugohe3/ppt-m
 - `workflows/interview-gate.md` — 逐项决策门禁（D0–D9）：大纲、页数、每页内容、切换动画、元素动画、配图方式与本地模型、放映节奏、交付物，每项都由用户拍板后再进既有门禁；D5 同时承接模型选择与 `1K`/`2K` 成本规则，出图阶段不再重复提问
 - 渲染后验收门（`workflows/generate-pptx.md`）— 导出后先用 `soffice` 转 PDF、再用 `pymupdf` 逐页转图并**每页都看**，才可宣称完成；清单列出 SVG 检查器看不见的四类失败
 - PPTX 项目符号修复（`scripts/svg_to_pptx/`）— 生成的正文不再继承母版 `bodyStyle` 项目符号：每个段落显式写 `buNone` + 缩进归零、母版默认符号被清除，作用域从 `body`/`subtitle` 扩到 `object` 槽位与普通文本框
-- manifest 断点续跑（`scripts/image_gen.py`）— 用「提示词+尺寸+模型」签名旁车文件（`.image_gen_state.json`）跨过流水线对 `image_prompts.json` 的重写，改一条提示词不再重出整套图；`--force` 仍可强制全部重出
+- manifest 断点续跑（`scripts/image_gen.py`）— 用完整覆盖提示词/尺寸/模型/background/reference_image/gif 及上游参考图依赖的签名旁车文件（`.image_gen_state.json`）跨过流水线对 `image_prompts.json` 的重写，改一条提示词不再重出整套图；`--force` 仍可强制全部重出，且本地 GPU 滑动窗口调度完整支持 `reference_image` DAG 依赖序与上游失败级联失败
 - `scripts/prompt_audit.py` + manifest — 仅供维护者的只读提示词预算审计（需 `tiktoken` 且要求仓库式布局；生成过程从不加载）
 - `references/qwen-image-2-1-prompting.md` + `templates/qwen_prompt_skeletons.md` — 官方示例库 40 余案例拆解出的提示词手册（决策流、分层骨架、文字锁定/编辑/多参考/分镜配方、alpha 验证纪律）及五套可填空骨架，源出 modelscope.cn/posts/436932
 - `scripts/test_backend_comfyui_smoke.py`、`test_export_regressions.py`、`test_manifest_resume.py` + `.github/workflows/smoke.yml` — 无 GPU 依赖的单元测试（尺寸解析、占位符注入、编码器分辨率跟随档位、后端注册表、采样覆盖告警、继承项目符号、断点续跑），每次推送到 `scripts/` 自动执行
 - `.env.example` / `.gitignore` / `README.md` — 本机配置文档；含个人路径的 `.env` 永不入库
 
-其余文件与官方 v6.10.0 一致（含真实字形宽度度量、原生图表/表格镜像导出、v6.7.1–v6.7.3 的 live preview 与 Edit Native 修复、v6.8.0 图表原地改写与任意 W:H 宽高比、v6.9.0 Image-to-PPTX 的 OCR/图层工具与 GIF 帧，以及 v6.10.0 的 Git 忽略 `templates/local` 个人模板库与自动迁移），另加渲染验收门背后的四项本机导出修复：正文显式 `buNone`、清除母版 `bodyStyle` 项目符号、符号作用域扩到 `body`/`subtitle` 之外、多行载体契约。
+其余文件与官方 v6.11.0 + `f266a329` 修复一致（含保留 `\u00a0` 的真实字形宽度度量、修复 `style.body_fill`/`band_fill` 与方位数据标签的原生图表/表格镜像导出、v6.10.1 并发 `import-sources` 文件锁与 Pixabay Key 脱敏、v6.11.0 单条目 `background`/`reference_image` DAG/`gif_frames` 清单、Gemini Nano Banana 3、原生透明图集沟槽吸附与柔光保留、稀疏 `animation_config` 与 `trigger_shape` 校验、Windows UTF-8/BOM/镜像路径修复，以及 Git 忽略 `templates/local` 个人模板库），另加渲染验收门背后的四项本机导出修复：正文显式 `buNone`、清除母版 `bodyStyle` 项目符号、符号作用域扩到 `body`/`subtitle` 之外、多行载体契约。
 
 ### 快速上手
 

@@ -234,3 +234,344 @@ class ManifestRateLimitOwnershipTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 backend_openai.generate("p", output_dir=tmp, filename="x")
         self.assertEqual(len(calls), backend_common.MAX_RETRIES + 1)
+
+
+def _two_frame_gif_bytes() -> bytes:
+    from PIL import Image
+
+    first = Image.new("P", (8, 8), 0)
+    second = Image.new("P", (8, 8), 0)
+    palette = [0, 0, 0, 255, 0, 0, 0, 255, 0] + [0] * (768 - 9)
+    for frame in (first, second):
+        frame.putpalette(palette)
+    first.putpixel((1, 1), 1)
+    second.putpixel((6, 6), 2)
+    buf = io.BytesIO()
+    first.save(
+        buf, format="GIF", save_all=True, append_images=[second],
+        duration=180, loop=0, transparency=0, disposal=2,
+    )
+    first.close()
+    second.close()
+    return buf.getvalue()
+
+
+def _png_bytes(rgba: tuple[int, int, int, int] = (200, 100, 40, 255)) -> bytes:
+    from PIL import Image
+
+    im = Image.new("RGBA", (8, 8), (0, 0, 0, 0))
+    im.putpixel((4, 4), rgba)
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    im.close()
+    return buf.getvalue()
+
+
+class ManifestPerItemOptionsTests(unittest.TestCase):
+    def _write_manifest(self, root: Path, items: list[dict]) -> Path:
+        path = root / "image_prompts.json"
+        path.write_text(json.dumps({"items": items}), encoding="utf-8")
+        return path
+
+    def test_load_manifest_rejects_invalid_background_gif_and_reference_fields(self) -> None:
+        base = {
+            "filename": "item.png", "prompt": "p", "aspect_ratio": "1:1",
+            "status": "Pending", "page_role": "local", "text_policy": "none",
+        }
+        invalid_cases: list[tuple[str, list[dict], str]] = [
+            ("bad_bg", [{**base, "background": "clear"}], "background"),
+            ("transparent_jpg", [{**base, "filename": "a.jpg", "background": "transparent"}], "transparent"),
+            ("gif_frames_low", [{**base, "filename": "a.gif", "gif_frames": 1}], "gif_frames"),
+            ("gif_frames_bool", [{**base, "filename": "a.gif", "gif_frames": True}], "gif_frames"),
+            ("gif_non_gif_ext", [{**base, "filename": "a.png", "gif_frames": 9}], ".gif"),
+            ("gif_ms_without_frames", [{**base, "gif_frame_ms": 200}], "requires 'gif_frames'"),
+            ("gif_ms_zero", [{**base, "filename": "a.gif", "gif_frames": 9, "gif_frame_ms": 0}], "gif_frame_ms"),
+            ("gif_with_slice", [{**base, "filename": "a.gif", "gif_frames": 9, "slice_grid": "1x2", "slice_names": "x,y"}], "slice_grid"),
+            ("ref_path_sep", [{**base, "reference_image": "../a.jpg"}], "bare filename"),
+            ("ref_self", [{**base, "reference_image": "item.png"}], "own filename"),
+            ("ref_cycle", [
+                {**base, "filename": "a.png", "reference_image": "b.png"},
+                {**base, "filename": "b.png", "reference_image": "a.png"},
+            ], "cyclic reference_image"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for label, items, pattern in invalid_cases:
+                with self.subTest(case=label):
+                    manifest_path = self._write_manifest(root, items)
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        image_gen.load_manifest(str(manifest_path))
+
+    def test_mixed_manifest_runs_waves_and_forwards_openai_options(self) -> None:
+        import base64
+        from PIL import Image
+        from image_backends import backend_openai
+
+        gif_b64 = base64.b64encode(_two_frame_gif_bytes()).decode("ascii")
+        png_b64 = base64.b64encode(_png_bytes()).decode("ascii")
+        recorded_requests: list[tuple[str, dict]] = []
+
+        def fake_post(url: str, *, headers=None, json=None, data=None, files=None, timeout=None):
+            payload = dict(json) if json is not None else dict(data)
+            recorded_requests.append((url, payload))
+            is_gif = payload.get("output_format") == "gif"
+            b64 = gif_b64 if is_gif else png_b64
+            return SimpleNamespace(ok=True, json=lambda b64=b64: {"data": [{"b64_json": b64}]})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            items = [
+                # Dependent edit GIF listed BEFORE its producer to prove wave ordering.
+                {
+                    "filename": "scene_loop.gif", "prompt": "animate steam",
+                    "aspect_ratio": "16:9", "status": "Pending",
+                    "page_role": "hero_page", "text_policy": "none",
+                    "reference_image": "scene_base.jpg",
+                    "gif_frames": 9, "gif_frame_ms": 180,
+                },
+                {
+                    "filename": "scene_base.jpg", "prompt": "static vent",
+                    "aspect_ratio": "16:9", "status": "Pending",
+                    "page_role": "hero_page", "text_policy": "none",
+                    "background": "opaque",
+                },
+                {
+                    "filename": "cutout_part.png", "prompt": "isolated gear",
+                    "aspect_ratio": "1:1", "status": "Pending",
+                    "page_role": "local", "text_policy": "none",
+                    "background": "transparent",
+                },
+                {
+                    "filename": "spark_alpha.gif", "prompt": "rising sparks",
+                    "aspect_ratio": "1:1", "status": "Pending",
+                    "page_role": "local", "text_policy": "none",
+                    "background": "transparent", "gif_frames": 8,
+                },
+            ]
+            manifest_path = self._write_manifest(root, items)
+            manifest = image_gen.load_manifest(str(manifest_path))
+
+            md = image_gen.render_manifest_md(manifest)
+            self.assertIn("| Background | transparent |", md)
+            self.assertIn("| Reference image | scene_base.jpg |", md)
+            self.assertIn("| GIF frames | 9 |", md)
+            self.assertIn("| GIF frame ms | 180 |", md)
+
+            # Even with OPENAI_BACKGROUND=transparent in env, opaque item overrides it.
+            with mock.patch.dict("os.environ", {"OPENAI_API_KEY": "test", "OPENAI_BACKGROUND": "transparent"}, clear=True), \
+                    mock.patch.object(backend_openai.requests, "post", side_effect=fake_post), \
+                    mock.patch.object(image_gen.time, "sleep"), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                ok, failed, skipped = image_gen._run_manifest(
+                    manifest, str(manifest_path), backend_openai,
+                    initial_concurrency=3, image_size="1K", output_dir=str(root), model=None,
+                )
+
+            self.assertEqual((ok, failed, skipped), (4, 0, 0))
+            # scene_loop.gif must run after scene_base.jpg (4th call, hitting /images/edits).
+            self.assertEqual(len(recorded_requests), 4)
+            self.assertTrue(recorded_requests[-1][0].endswith("/images/edits"))
+            self.assertEqual(recorded_requests[-1][1]["frame_count"], 9)
+            self.assertEqual(recorded_requests[-1][1]["frame_duration_ms"], 180)
+            by_prompt = {payload["prompt"]: (url, payload) for url, payload in recorded_requests}
+            self.assertEqual(by_prompt["static vent"][1]["background"], "opaque")
+            self.assertEqual(by_prompt["isolated gear"][1]["background"], "transparent")
+            self.assertEqual(by_prompt["rising sparks"][1]["background"], "transparent")
+            self.assertEqual(by_prompt["rising sparks"][1]["output_format"], "gif")
+            self.assertEqual(by_prompt["rising sparks"][1]["frame_count"], 8)
+
+            # Both GIF files survive verbatim as multi-frame animations.
+            for gif_name in ("scene_loop.gif", "spark_alpha.gif"):
+                with Image.open(root / gif_name) as im:
+                    self.assertTrue(getattr(im, "is_animated", False))
+                    self.assertEqual(getattr(im, "n_frames", 1), 2)
+
+    def test_failed_reference_producer_cascades_without_calling_backend(self) -> None:
+        calls: list[str] = []
+
+        def generate(**kwargs: object) -> str:
+            calls.append(str(kwargs["filename"]))
+            raise ValueError("simulated bad prompt")
+
+        backend = SimpleNamespace(
+            generate=generate,
+            SUPPORTS_REFERENCE_IMAGE=True,
+            SUPPORTS_GIF=True,
+            SUPPORTS_BACKGROUND=True,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            items = [
+                {
+                    "filename": "base.jpg", "prompt": "p", "aspect_ratio": "1:1",
+                    "status": "Pending", "page_role": "local", "text_policy": "none",
+                },
+                {
+                    "filename": "hop1.png", "prompt": "edit1", "aspect_ratio": "1:1",
+                    "status": "Pending", "page_role": "local", "text_policy": "none",
+                    "reference_image": "base.jpg",
+                },
+                {
+                    "filename": "hop2.gif", "prompt": "edit2", "aspect_ratio": "1:1",
+                    "status": "Pending", "page_role": "local", "text_policy": "none",
+                    "reference_image": "hop1.png", "gif_frames": 8,
+                },
+            ]
+            manifest_path = self._write_manifest(root, items)
+            manifest = image_gen.load_manifest(str(manifest_path))
+            with mock.patch.object(image_gen.time, "sleep"), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                ok, failed, skipped = image_gen._run_manifest(
+                    manifest, str(manifest_path), backend,
+                    initial_concurrency=3, image_size="1K", output_dir=str(root), model=None,
+                )
+            self.assertEqual(calls, ["base.jpg"])
+            self.assertEqual((ok, failed, skipped), (0, 3, 0))
+            self.assertIn("source item failed", manifest["items"][1]["last_error"])
+            self.assertIn("source item failed", manifest["items"][2]["last_error"])
+
+    def test_unsupported_backend_fails_only_items_using_unsupported_options(self) -> None:
+        from PIL import Image
+
+        def generate(**kwargs: object) -> str:
+            path = Path(str(kwargs["output_dir"])) / str(kwargs["filename"])
+            Image.new("RGB", (8, 8), "blue").save(path, format="JPEG")
+            return str(path)
+
+        plain_backend = SimpleNamespace(generate=generate)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            items = [
+                {
+                    "filename": "plain.jpg", "prompt": "p", "aspect_ratio": "1:1",
+                    "status": "Pending", "page_role": "local", "text_policy": "none",
+                },
+                {
+                    "filename": "cutout.png", "prompt": "p", "aspect_ratio": "1:1",
+                    "status": "Pending", "page_role": "local", "text_policy": "none",
+                    "background": "transparent",
+                },
+                {
+                    "filename": "loop.gif", "prompt": "p", "aspect_ratio": "1:1",
+                    "status": "Pending", "page_role": "local", "text_policy": "none",
+                    "gif_frames": 8,
+                },
+            ]
+            manifest_path = self._write_manifest(root, items)
+            manifest = image_gen.load_manifest(str(manifest_path))
+            with mock.patch.object(image_gen.time, "sleep"), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                ok, failed, skipped = image_gen._run_manifest(
+                    manifest, str(manifest_path), plain_backend,
+                    initial_concurrency=3, image_size="1K", output_dir=str(root), model=None,
+                )
+            self.assertEqual((ok, failed, skipped), (1, 2, 0))
+            self.assertEqual(manifest["items"][0]["status"], "Generated")
+            self.assertEqual(manifest["items"][1]["status"], "Failed")
+            self.assertIn("background", manifest["items"][1]["last_error"])
+            self.assertEqual(manifest["items"][2]["status"], "Failed")
+            self.assertIn("gif_frames", manifest["items"][2]["last_error"])
+
+    def test_single_image_cli_background_flag_validation_and_forwarding(self) -> None:
+        backend = SimpleNamespace(generate=mock.Mock(), SUPPORTS_BACKGROUND=True)
+        out = io.StringIO()
+        with mock.patch.dict("os.environ", {}, clear=True), \
+                mock.patch.object(image_gen, "_load_image_env_file"), \
+                mock.patch.object(image_gen, "_resolve_backend", return_value=(backend, "openai")), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            with mock.patch.object(sys, "argv", ["image_gen.py", "gear", "--background", "transparent", "-f", "gear.png"]):
+                image_gen.main()
+            self.assertEqual(backend.generate.call_args.kwargs["background"], "transparent")
+
+            backend.generate.reset_mock()
+            for filename in ("gear.jpg", "gear.bmp"):
+                with self.subTest(filename=filename):
+                    argv = ["image_gen.py", "gear", "--background", "transparent", "-f", filename]
+                    with mock.patch.object(sys, "argv", argv):
+                        with self.assertRaises(SystemExit) as bad_ext:
+                            image_gen.main()
+                    self.assertEqual(bad_ext.exception.code, 2)
+                    backend.generate.assert_not_called()
+
+            with mock.patch.object(sys, "argv", ["image_gen.py", "--manifest", "m.json", "--background", "transparent"]):
+                with self.assertRaises(SystemExit) as conflict:
+                    image_gen.main()
+            self.assertEqual(conflict.exception.code, 2)
+
+    def test_manifest_rejects_non_image_reference_before_calling_backend(self) -> None:
+        from PIL import Image
+
+        calls: list[str] = []
+
+        def generate(**kwargs: object) -> str:
+            filename = str(kwargs["filename"])
+            calls.append(filename)
+            path = Path(str(kwargs["output_dir"])) / filename
+            Image.new("RGB", (8, 8), "teal").save(path, format="PNG")
+            return str(path)
+
+        backend = SimpleNamespace(generate=generate, SUPPORTS_REFERENCE_IMAGE=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            items = [
+                {
+                    "filename": "bad_edit.png", "prompt": "edit", "aspect_ratio": "1:1",
+                    "status": "Pending", "page_role": "local", "text_policy": "none",
+                    "reference_image": "image_prompts.json",
+                },
+                {
+                    "filename": "downstream.png", "prompt": "edit2", "aspect_ratio": "1:1",
+                    "status": "Pending", "page_role": "local", "text_policy": "none",
+                    "reference_image": "bad_edit.png",
+                },
+                {
+                    "filename": "plain.png", "prompt": "plain", "aspect_ratio": "1:1",
+                    "status": "Pending", "page_role": "local", "text_policy": "none",
+                },
+            ]
+            manifest_path = self._write_manifest(root, items)
+            manifest = image_gen.load_manifest(str(manifest_path))
+            with mock.patch.object(image_gen.time, "sleep"), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                ok, failed, skipped = image_gen._run_manifest(
+                    manifest, str(manifest_path), backend,
+                    initial_concurrency=3, image_size="1K", output_dir=str(root), model=None,
+                )
+            self.assertEqual(calls, ["plain.png"])
+            self.assertEqual((ok, failed, skipped), (1, 2, 0))
+            self.assertEqual(manifest["items"][0]["status"], "Failed")
+            self.assertIn("must be an image file", manifest["items"][0]["last_error"])
+            self.assertEqual(manifest["items"][1]["status"], "Failed")
+            self.assertIn("source item failed", manifest["items"][1]["last_error"])
+            self.assertEqual(manifest["items"][2]["status"], "Generated")
+
+    def test_single_image_cli_reference_image_rejects_non_image_file(self) -> None:
+        from PIL import Image
+
+        backend = SimpleNamespace(generate=mock.Mock(), SUPPORTS_REFERENCE_IMAGE=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            json_ref = root / "image_prompts.json"
+            json_ref.write_text('{"items": []}\n', encoding="utf-8")
+            empty_ref = root / "empty.png"
+            empty_ref.write_bytes(b"")
+            good_ref = root / "good.png"
+            Image.new("RGB", (8, 8), "coral").save(good_ref, format="PNG")
+
+            out = io.StringIO()
+            with mock.patch.dict("os.environ", {}, clear=True), \
+                    mock.patch.object(image_gen, "_load_image_env_file"), \
+                    mock.patch.object(image_gen, "_resolve_backend", return_value=(backend, "openai")), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                for bad_ref in (json_ref, empty_ref):
+                    with self.subTest(ref=bad_ref.name):
+                        argv = ["image_gen.py", "recolor", "--reference-image", str(bad_ref)]
+                        with mock.patch.object(sys, "argv", argv):
+                            with self.assertRaises(SystemExit) as cm:
+                                image_gen.main()
+                        self.assertEqual(cm.exception.code, 2)
+                        backend.generate.assert_not_called()
+
+                with mock.patch.object(sys, "argv", ["image_gen.py", "recolor", "--reference-image", str(good_ref)]):
+                    image_gen.main()
+                self.assertEqual(backend.generate.call_args.kwargs["reference_image"], str(good_ref))
