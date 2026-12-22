@@ -163,6 +163,29 @@ class NumberFormatTests(unittest.TestCase):
 
 
 class ChartExPayloadGuardTests(unittest.TestCase):
+    def test_chartex_rejects_unrepresented_classic_titles_and_style(self) -> None:
+        for kind in ("treemap", "sunburst", "histogram", "pareto", "waterfall", "funnel", "boxWhisker"):
+            payload = {"type": kind, "series": [{"name": "Revenue", "values": [3, 4]}]}
+            if kind not in {"histogram", "boxWhisker"}:
+                payload["categories"] = ["A", "B"]
+            self.assertEqual(_chart_data(payload)["kind"], "chartex")
+            for scope, key, value in (
+                ("", "axis_titles", {"value": "USD"}),
+                ("style", "plot_area_fill", "#123456"),
+                ("style", "grid_color", "#123456"),
+                ("style", "axisTitles", {"category": "Month"}),
+                ("", "valueAxisTitle", "Revenue"),
+                ("", "plotBackground", "#abcdef"),
+                ("", "gridlineColor", "#abcdef"),
+            ):
+                extra = {key: value}
+                if scope:
+                    extra = {scope: extra}
+                with self.subTest(kind=kind, key=key), self.assertRaisesRegex(
+                    RuntimeError, rf"{key}.*classic charts only",
+                ):
+                    _chart_data({**payload, **extra})
+
     def test_chartex_refuses_a_classic_axes_block(self) -> None:
         from svg_to_pptx.native_objects.chart_data import _chart_data
 
@@ -179,7 +202,83 @@ class ChartExPayloadGuardTests(unittest.TestCase):
         self.assertEqual(_chart_data(payload)["kind"], "chartex")
 
 
+class ClassicSeriesStyleTests(unittest.TestCase):
+    def test_rejects_series_style_fields_the_chart_does_not_render(self) -> None:
+        for key, value, kinds in (
+            ("point_colors", ["#abcdef"] * 3, ("area", "radar", "radarMarkers", "radarFilled")),
+            ("line_width", 2, ("column", "bar")),
+            ("fill_opacity", 0, ("bar", "column", "line", "pie", "doughnut", "pieOfPie", "radar")),
+        ):
+            for kind in kinds:
+                with self.subTest(kind=kind, key=key), self.assertRaisesRegex(RuntimeError, key):
+                    _chart_data(_bar_payload(type=kind, series=[{"values": [1, 2, 3], key: value}]))
+        with self.assertRaisesRegex(RuntimeError, "point_colors"):
+            _chart_data(_bar_payload(type="area", pointColors=["#abcdef"] * 3))
+
+    def test_combo_normalizes_plot_type_before_checking_series_style(self) -> None:
+        chart = {"type": "combo", "categories": ["A", "B"]}
+        area = {"type": "line", "area_fill": True, "values": [1, 2], "fillOpacity": 0.3, "lineWidth": 2}
+        line = {"type": "line", "values": [3, 4], "line_width": 3, "pointColors": [None, "#123456"]}
+        data = _chart_data({**chart, "series": [area, line]})
+        self.assertEqual([plot["type"] for plot in data["plots"]], ["area", "line"])
+        self.assertEqual(data["series"][0]["fill_opacity"], 0.3)
+        self.assertEqual(data["series"][1]["line_width"], 3)
+        for kind, key, value in (
+            ("column", "line_width", 2), ("line", "fill_opacity", 0.4),
+            ("area", "point_colors", ["#123456", "#abcdef"]),
+        ):
+            item = {"values": [4, 5], key: value}
+            with self.subTest(kind=kind, key=key):
+                with self.assertRaisesRegex(RuntimeError, key):
+                    _chart_data({**chart, "series": [line, {"type": kind, **item}]})
+                with self.assertRaisesRegex(RuntimeError, key):
+                    _chart_data({**chart, "plots": [{"type": kind, "series": [item]}]})
+
+
 class CategoryOrderTests(unittest.TestCase):
+    def test_secondary_rank_axis_reverses_without_moving_hidden_baseline(self) -> None:
+        xml = _render({
+            "type": "combo", "categories": ["A", "B"],
+            "plots": [
+                {"type": "column", "series": [{"values": [4, 3]}]},
+                {"type": "line", "axis": "secondary", "series": [{"values": [1, 2]}]},
+            ],
+            "axes": {"secondary_value": {"minimum": 0, "maximum": 3, "reverse": True}},
+        })
+        root = ET.fromstring(xml)
+        self.assertEqual(
+            [ax.get("val") for ax in root.findall(".//{*}valAx/{*}scaling/{*}orientation")],
+            ["minMax", "maxMin"],
+        )
+        self.assertEqual(root.findall(".//{*}catAx/{*}crosses")[-1].get("val"), "autoZero")
+
+    def test_pie_cache_needs_a_visible_label_carrier(self) -> None:
+        fallback = _marker('<g id="legend"><text>Apr</text><text>May</text></g>')
+        for kind in ("pie", "doughnut", "pieOfPie"):
+            with self.subTest(kind=kind):
+                payload = {"type": kind, "categories": ["Apr", "May"], "series": [{"values": [2, 3]}]}
+                self.assertIn("'Apr', 'May'", " ".join(_native_chart_chrome_warnings(fallback, payload)))
+                for labels in ({"notes": ["Apr", "May"]}, {"show_legend": True}):
+                    self.assertEqual(_native_chart_chrome_warnings(fallback, {**payload, **labels}), [])
+
+    def test_hidden_category_axis_uses_visible_point_labels_only(self) -> None:
+        payload = _bar_payload(axes={"category": {"label_position": "none"}})
+        fallback = _marker("<text>A</text>")
+        self.assertIn("visible text not projected", " ".join(_native_chart_chrome_warnings(fallback, payload)))
+        payload["data_labels"] = {"show_category": True}
+        self.assertEqual(_native_chart_chrome_warnings(fallback, payload), [])
+
+    def test_negative_bubble_sizes_are_reserved_for_source_charts(self) -> None:
+        from svg_to_pptx.native_objects.chart_data import validate_chart_payload
+
+        for data in ({"points": [[1, 2, -3]]}, {"x": [1], "y": [2], "size": [-3]}):
+            payload = {"type": "bubble", "series": [data]}
+            with self.subTest(data=data):
+                with self.assertRaisesRegex(RuntimeError, "non-negative"):
+                    _chart_data(payload)
+                validate_chart_payload(payload)
+                self.assertEqual(_chart_data(payload, preserve_source=True)["series"][0]["sizes"], [-3])
+
     def test_bar_categories_read_top_down_with_value_axis_at_bottom(self) -> None:
         xml = _render(_bar_payload())
         cat_ax = xml[xml.index("<c:catAx>"):xml.index("</c:catAx>")]
@@ -233,6 +332,19 @@ class CategoryOrderTests(unittest.TestCase):
 
 
 class LineMarkerTests(unittest.TestCase):
+    def test_marker_palette_uses_emitted_defaults_and_explicit_nulls(self) -> None:
+        payload = _bar_payload(
+            type="line", line_style="lineMarker", colors=["#ABCDEF"],
+            series=[{"values": [1, 2, 3]}, {"values": [4, 5, 6]}],
+        )
+        fallback = _marker('<circle cx="10" cy="10" r="5" fill="#ED7D31"/>')
+        self.assertEqual(_native_chart_chrome_warnings(fallback, payload), [])
+        self.assertIn('val="ED7D31"', _render(payload))
+        for series in payload["series"]:
+            series["point_colors"] = [None, None, None]
+        self.assertIn("point marker(s)", " ".join(_native_chart_chrome_warnings(fallback, payload)))
+        self.assertEqual(_render(payload).count('<c:dPt><c:idx val="0"/><c:marker><c:symbol val="none"/>'), 2)
+
     def test_line_marker_style_writes_sized_coloured_markers(self) -> None:
         payload = {
             "type": "line",
@@ -287,6 +399,17 @@ class LineMarkerTests(unittest.TestCase):
 
 
 class GapAndFillTests(unittest.TestCase):
+    def test_wide_bar_cannot_become_a_chart_background(self) -> None:
+        fallback = (
+            '<rect x="0" y="130" width="140" height="130" fill="#4472C4"/>'
+            '<rect x="160" y="0" width="140" height="260" fill="#4472C4"/>'
+        )
+        area = ET.fromstring(_render(_bar_payload(), fallback)).find("{*}spPr")
+        self.assertIsNotNone(area.find("{*}noFill"))
+        panel = '<rect width="300" height="260" fill="#123456"/>'
+        area = ET.fromstring(_render(_bar_payload(), panel + fallback)).find("{*}spPr")
+        self.assertEqual(area.find("{*}solidFill/{*}srgbClr").get("val"), "123456")
+
     def test_null_values_leave_gaps_in_the_cache(self) -> None:
         payload = {
             "type": "line",
@@ -321,6 +444,16 @@ class GapAndFillTests(unittest.TestCase):
         payload["series"][0]["line_width"] = 3
         xml = _render(payload)
         self.assertIn('<a:ln w="28575">', xml[xml.index("<c:ser>"):xml.index("</c:ser>")])
+
+    def test_area_sharing_requires_explicit_matching_plots(self) -> None:
+        payload = {"type": "combo", "categories": ["A", "B"], "plots": [
+            {"type": kind, "series": [{"name": "S", "values": [1, 2]}]} for kind in ("area", "line")
+        ]}
+        self.assertIn("Sheet1!$C$2:$C$3", _render(payload))
+        payload["share_area_data"] = True
+        payload["plots"][1]["series"][0]["values"][0] = 3
+        with self.assertRaisesRegex(RuntimeError, "share_area_data"):
+            _chart_data(payload)
 
     def test_area_warnings_report_translucency_and_overlaid_lines(self) -> None:
         fallback = (

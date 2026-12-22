@@ -12,17 +12,19 @@ because cairo's text API has no font-fallback chain — CJK characters render as
 tofu boxes for any deck whose font-family list relies on system fallback.
 
 Usage:
-    python3 scripts/visual_review.py <project_path>
+    python3 scripts/visual_review.py <project_path>  # Read live_preview/lock.json automatically
     python3 scripts/visual_review.py <project_path> --pages 02 03
-    python3 scripts/visual_review.py <project_path> --server-url http://localhost:5050
+    python3 scripts/visual_review.py <project_path> --contact-sheet
+    python3 scripts/visual_review.py <project_path> --server-url http://localhost:6060
 
 Exit codes (per references/visual-review.md §7):
     0 — all requested pages rendered
     2 — live-preview server not reachable for this project
     3 — rendering backend (playwright + chromium) missing or unable to launch
-    4 — one or more page-level render failures (details in stderr)
+    4 — one or more page or contact sheet failures (details in stderr)
 
-Output: JSON summary printed to stdout, PNGs written to <project>/.preview/.
+Output: JSON summary on stdout, PNGs in <project>/.preview/ and optional
+pixel warnings on stderr. See scripts/docs/svg-pipeline.md.
 """
 
 from __future__ import annotations
@@ -42,10 +44,15 @@ from decimal import Decimal
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from console_encoding import configure_utf8_stdio
-from server_common import lock_pid, process_alive, read_lock
-from slide_roster import discover_slide_svgs
-from svg_to_pptx.canvas_contract import parse_project_svg_root
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from console_encoding import configure_utf8_stdio  # noqa: E402
+from contact_sheet import build_contact_sheet  # noqa: E402
+from server_common import lock_pid, process_alive, read_lock  # noqa: E402
+from slide_roster import discover_slide_svgs  # noqa: E402
+from svg_to_pptx.canvas_contract import parse_project_svg_root  # noqa: E402
 
 configure_utf8_stdio()
 
@@ -54,6 +61,11 @@ configure_utf8_stdio()
 # color bucket holds >= ALL_BG_THRESHOLD of pixels. Guards against blank
 # renders without false-firing on legitimate sparse dark layouts.
 ALL_BG_THRESHOLD = 0.99
+_NEAR_BACKGROUND = 0.985
+_CHANNEL_TOLERANCE = 8
+_INK_CONTRAST = 32
+_HIGH_CHROMA = 200
+_HIGH_CHROMA_COVERAGE = 0.55
 
 
 def _safe_print(msg: str) -> None:
@@ -94,27 +106,56 @@ def file_lock(lock_path: Path, timeout: float = 30.0):
             pass
 
 
-def is_all_background(png_bytes: bytes) -> bool:
-    """Histogram check: quantize each channel to 4 bits, count dominant bucket.
-    Returns True only when the PNG is essentially monochrome (blank render)."""
+def inspect_png(png_bytes: bytes) -> tuple[bool, list[str]]:
+    """Return the blank-render flag and independent advisory pixel findings."""
     try:
-        from PIL import Image
+        from PIL import Image, ImageChops, ImageStat
     except ImportError:
-        # PIL not installed — skip this check, the rubric subagent will
-        # re-validate visually.
-        return False
+        return False, []
 
-    img = Image.open(io.BytesIO(png_bytes)).convert('RGB')
-    pixels = img.getdata()
-    total = img.width * img.height
-    if total == 0:
-        return True
-    counts: dict[tuple[int, int, int], int] = {}
-    for r, g, b in pixels:
-        key = (r >> 4, g >> 4, b >> 4)
-        counts[key] = counts.get(key, 0) + 1
-    dominant = max(counts.values())
-    return dominant / total >= ALL_BG_THRESHOLD
+    with Image.open(io.BytesIO(png_bytes)) as png:
+        rgb = png.convert('RGB')
+    # Preserve the full-resolution 4-bit dispatch check. Averaging pixels can
+    # turn complementary stripes into a uniform gray page.
+    buckets = rgb.point([v >> 4 for v in range(256)] * 3).getcolors(4096)
+    total = rgb.width * rgb.height
+    all_background = max(buckets)[0] / total >= ALL_BG_THRESHOLD
+    warnings = []
+
+    # Channel medians tolerate small foregrounds and 4-bit bucket boundaries.
+    channels = rgb.split()
+    red, green, blue = (
+        channel.point([abs(v - base) for v in range(256)])
+        for channel, base in zip(channels, ImageStat.Stat(rgb).median)
+    )
+    distance = ImageChops.lighter(ImageChops.lighter(red, green), blue)
+    histogram = distance.histogram()
+    near = sum(histogram[:_CHANNEL_TOLERANCE + 1]) / total
+    if all_background or near > _NEAR_BACKGROUND:
+        # Sparse lettering has gaps across its ink bounds. A tiny solid loading
+        # artifact or a few stray pixels should still count as a blank render.
+        ink = sum(histogram[_INK_CONTRAST + 1:])
+        bounds = distance.point([255 if v > _INK_CONTRAST else 0 for v in range(256)]).getbbox()
+        if bounds and ink / total >= 0.0005 and (bounds[2] - bounds[0]) * (bounds[3] - bounds[1]) > 2 * ink:
+            all_background = False
+        elif all_background:
+            warnings.append('PNG rendered but is all-background')
+        else:
+            warnings.append(f'nearly uniform PNG ({near:.1%} background), check for missing content')
+
+    red, green, blue = channels
+    light = ImageChops.lighter(ImageChops.lighter(red, green), blue)
+    dark = ImageChops.darker(ImageChops.darker(red, green), blue)
+    spread = ImageChops.subtract(light, dark).histogram()
+    saturated = sum(spread[_HIGH_CHROMA:]) / total
+    if saturated > _HIGH_CHROMA_COVERAGE:
+        warnings.append(f'high saturation across {saturated:.1%} of the page, check if intentional')
+    return all_background, warnings
+
+
+def is_all_background(png_bytes: bytes) -> bool:
+    """Return the legacy blank-render flag for callers that only need that signal."""
+    return inspect_png(png_bytes)[0]
 
 
 def fetch_slide_content(server_url: str, page_name: str, timeout: float = 5.0) -> str:
@@ -220,10 +261,17 @@ def render_pages(server_url: str, pages: list[str], preview_dir: Path) -> list[d
                     out_path.write_bytes(png_bytes)
                     rec['path'] = str(out_path)
                     rec['bytes'] = len(png_bytes)
-                    rec['all_background'] = is_all_background(png_bytes)
-                    rec['ok'] = True
                 except Exception as e:  # noqa: BLE001 — best-effort per-page
                     rec['error'] = f'{type(e).__name__}: {e}'
+                else:
+                    rec['ok'] = True
+                    try:
+                        rec['all_background'], warnings = inspect_png(png_bytes)
+                    except Exception as exc:  # noqa: BLE001 — optional analysis cannot fail a saved render
+                        rec['all_background'] = False
+                        warnings = [f'pixel check skipped ({exc})']
+                    if warnings:
+                        rec['pixel_warnings'] = warnings
                 finally:
                     if pg is not None:
                         try:
@@ -303,9 +351,10 @@ def check_server(server_url: str, project_path: Path) -> None:
         )
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description='Render project SVGs to PNGs for visual review.',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument('project_path', help='Path to project directory (contains svg_output/)')
     parser.add_argument(
@@ -322,7 +371,15 @@ def main() -> int:
         '--lock-timeout', type=float, default=30.0,
         help='Seconds to wait for render lock (default: 30)',
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        '--contact-sheet', nargs='?', type=Path, const=True, metavar='PATH',
+        help='Write a labeled PNG grid (default path: <project>/.preview/contact_sheet.png).',
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
 
     project_path = Path(args.project_path).resolve()
     if not project_path.is_dir():
@@ -359,6 +416,8 @@ def main() -> int:
 
     preview_dir = project_path / '.preview'
     lock_path = preview_dir / '.render.lock'
+    sheet = None
+    sheet_failed = False
 
     with file_lock(lock_path, timeout=args.lock_timeout):
         try:
@@ -370,11 +429,21 @@ def main() -> int:
             )
             return 3
 
+        if args.contact_sheet is not None:
+            images = [Path(rec['path']) for rec in records if rec['ok']]
+            if images:
+                output = preview_dir / 'contact_sheet.png' if args.contact_sheet is True else args.contact_sheet
+                try:
+                    sheet = build_contact_sheet(images, output)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    _safe_print(f'[FAIL] contact sheet: {exc}')
+                    sheet_failed = True
+
     for rec in records:
         if not rec['ok']:
             _safe_print(f"[FAIL] {rec['page']}: {rec.get('error')}")
-        elif rec.get('all_background'):
-            _safe_print(f"[WARN] {rec['page']}: PNG rendered but is all-background")
+        elif rec.get('pixel_warnings'):
+            _safe_print(f"[WARN] {rec['page']}: {', '.join(rec['pixel_warnings'])}")
 
     summary = {
         'project': str(project_path),
@@ -384,12 +453,14 @@ def main() -> int:
         'all_background': sum(1 for r in records if r.get('all_background')),
         'pages': records,
     }
+    if sheet is not None:
+        summary['contact_sheet'] = str(sheet)
     print(json.dumps(summary, indent=2, ensure_ascii=False))
 
-    if summary['failed']:
+    if summary['failed'] or sheet_failed:
         return 4
     return 0
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    raise SystemExit(main())

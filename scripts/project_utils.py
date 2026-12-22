@@ -14,6 +14,7 @@ from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 from console_encoding import configure_utf8_stdio
+from project_management.spec_blocks import outline_mode, page_count_bounds, project_information
 from slide_roster import discover_slide_svgs
 from svg_to_pptx.canvas_contract import (
     CanvasContractError,
@@ -289,9 +290,12 @@ def validate_communication_trace(
             communication_block = lock_text[
                 communication_match.end():section_end
             ]
+            required = _COMMUNICATION_TRACE_KEYS
+            if re.search(r'^##[ \t]+project[ \t]*$', lock_text, flags=re.MULTILINE):
+                required = (*required, 'primary_language')
             missing_keys = [
                 key
-                for key in _COMMUNICATION_TRACE_KEYS
+                for key in required
                 if re.search(
                     rf'^-[ \t]+{re.escape(key)}[ \t]*:',
                     communication_block,
@@ -310,6 +314,9 @@ def validate_communication_trace(
         design_text = design_spec.read_text(encoding='utf-8-sig')
     except OSError as exc:
         return [f'Communication trace: unable to read specification files: {exc}']
+
+    if outline_mode(design_text) == 'unrestricted':
+        return errors
 
     outline_match = re.search(
         r'^##[ \t]+IX\.[ \t]+Content Outline\b.*$',
@@ -354,13 +361,13 @@ def validate_communication_trace(
         )
         slide_block = outline[slide_match.end():block_end]
         if re.search(
-            r'^[ \t]*-[ \t]+(?:\*\*)?Audience move(?:\*\*)?[ \t]*:',
+            r'^[ \t]*-[ \t]+(?:\*\*)?Audience move(?:\*\*)?[ \t]*:[ \t]*\S',
             slide_block,
             flags=re.IGNORECASE | re.MULTILINE,
         ) is None:
             missing_moves.append(slide_match.group(1))
         if re.search(
-            r'^[ \t]*-[ \t]+(?:\*\*)?Relationships(?:\*\*)?[ \t]*:',
+            r'^[ \t]*-[ \t]+(?:\*\*)?Relationships(?:\*\*)?[ \t]*:[ \t]*\S',
             slide_block,
             flags=re.IGNORECASE | re.MULTILINE,
         ) is None:
@@ -409,14 +416,44 @@ def _outline_slide_numbers(design_text: str) -> List[int] | None:
     ]
 
 
-def validate_outline_roster(project_path: str | Path) -> List[str]:
-    """Compare the design_spec §IX Slide numbers with the svg_output/ roster.
+def validate_slide_numbers(
+    svg_files: List[Path], page_count: str = 'unrestricted', *, partial_roster: bool = False,
+) -> List[str]:
+    """Require unique positive page numbers now and full coverage at release."""
+    try:
+        lower, upper = page_count_bounds(page_count)
+    except ValueError as exc:
+        return [f'Outline roster: {exc}']
+    pages: Dict[int, str] = {}
+    errors = []
+    for path in svg_files:
+        match = re.match(r'[0-9]+', path.stem)
+        if not match or int(match[0]) == 0:
+            errors.append(f'Outline roster: {path.name} needs a positive page number prefix.')
+            continue
+        number = int(match[0])
+        if number in pages:
+            errors.append(f'Outline roster: duplicate page {number:02d} in {pages[number]} and {path.name}.')
+        elif upper is not None and number > upper:
+            errors.append(f'Outline roster: {path.name} exceeds Page Count {page_count}.')
+        pages[number] = path.name
+    if not partial_roster:
+        if len(pages) < lower:
+            errors.append(f'Outline roster: Page Count {page_count} requires at least {lower} SVG page(s).')
+        for expected, number in enumerate(sorted(pages), 1):
+            if number != expected:
+                errors.append(f'Outline roster: no SVG for Slide {expected:02d} before {pages[number]}.')
+                break
+    return errors
+
+
+def validate_outline_roster(project_path: str | Path, *, partial_roster: bool = False) -> List[str]:
+    """Compare the svg_output/ roster with §I Page Count or planned §IX slides.
 
     A revision round that inserts, drops, or renumbers a page can leave the
     outline naming a page that no SVG carries (or an SVG the outline never
-    planned) while every per-file check still passes. Only a complete roster
-    is comparable, so callers run this at the final gate; an empty
-    ``svg_output/`` (before authoring) is not a mismatch.
+    planned) while every per-file check still passes. Legacy planned projects
+    keep the pre-authoring exemption for an empty roster.
     """
     root = Path(project_path)
     design_spec = next(
@@ -424,19 +461,22 @@ def validate_outline_roster(project_path: str | Path) -> List[str]:
         None,
     )
     svg_output = root / 'svg_output'
-    if design_spec is None or not svg_output.is_dir():
-        return []
-    svg_numbers = set()
-    for svg_file in discover_slide_svgs(svg_output):
-        match = re.match(r'(\d+)', svg_file.name)
-        if match:
-            svg_numbers.add(int(match.group(1)))
-    if not svg_numbers:
+    if design_spec is None:
         return []
     try:
         design_text = design_spec.read_text(encoding='utf-8-sig')
     except OSError as exc:
         return [f'Outline roster: unable to read {design_spec.name}: {exc}']
+    info = project_information(design_text)
+    files = discover_slide_svgs(svg_output)
+    if info.get('Outline Mode') == 'unrestricted':
+        return validate_slide_numbers(files, info.get('Page Count', ''), partial_roster=partial_roster)
+    if not files:
+        return []
+    errors = validate_slide_numbers(files, partial_roster=partial_roster)
+    if errors or partial_roster:
+        return errors
+    svg_numbers = {int(re.match(r'[0-9]+', path.stem)[0]) for path in files}
     outline_numbers = _outline_slide_numbers(design_text)
     if not outline_numbers:
         return []
@@ -599,6 +639,28 @@ def validate_outline_hyperlinks(project_path: str | Path) -> List[str]:
     return errors
 
 
+def is_compiled_lock(text: str) -> bool:
+    """Identify compiler output independently of the shared v1 marker."""
+    return bool(re.search(r"^##[ \t]+project[ \t]*$", text, re.M))
+
+
+def missing_design_error(project: Path, lock_text: Optional[str] = None) -> Optional[str]:
+    """Require the canonical design source for locks containing a project section."""
+    if (project / "design_spec.md").is_file():
+        return None
+    if lock_text is None:
+        lock = project / "spec_lock.md"
+        if not lock.is_file():
+            return None
+        try:
+            lock_text = lock.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeError) as exc:
+            return f"Cannot read spec_lock.md: {exc}"
+    if is_compiled_lock(lock_text):
+        return "Missing design_spec.md for compiled spec_lock.md. Restore the design source and run compile-lock."
+    return None
+
+
 def validate_project_structure(
     project_path: str,
     verbose: bool = False,
@@ -640,22 +702,24 @@ def validate_project_structure(
         errors.append(f"Not a valid directory: {project_path}")
         return False, errors, warnings
 
-    # Check required files
-    if not (project_path / 'README.md').exists():
+    # Quick Mode deliberately omits both files.
+    has_spec = any((project_path / name).is_file() for name in _DESIGN_SPEC_NAMES)
+    guided = has_spec or (project_path / 'spec_lock.md').is_file()
+    if guided and not (project_path / 'README.md').exists():
         msg = "Missing README.md (optional project notes; nothing reads it)"
         if use_helper and verbose:
             msg += "\n" + ErrorHelper.format_error_message('missing_readme',
                                                            {'project_path': str(project_path)})
         warnings.append(msg)
 
-    # Check design specification file
-    has_spec = any((project_path / name).exists() for name in _DESIGN_SPEC_NAMES)
-    if not has_spec:
+    if error := missing_design_error(project_path):
+        errors.append(error)
+    elif guided and not has_spec:
         msg = "Missing design specification file (suggested filename: design_spec.md)"
         if use_helper and verbose:
             msg += "\n" + ErrorHelper.format_error_message('missing_spec')
         warnings.append(msg)
-    elif validate_communication:
+    elif has_spec and validate_communication:
         errors.extend(validate_communication_trace(project_path))
 
     # Check svg_output directory
@@ -680,7 +744,7 @@ def validate_project_structure(
         else:
             # Validate SVG file naming (consistent with project_manager.py)
             for svg_file in svg_files:
-                if not re.match(r'^(slide_\d+_\w+|P?\d+_.+)\.svg$', svg_file.name):
+                if not re.match(r'^[0-9]+(?:_.+)?\.svg$', svg_file.name):
                     msg = f"Non-standard SVG file naming: {svg_file.name}"
                     if use_helper and verbose:
                         msg += "\n" + ErrorHelper.format_error_message('invalid_svg_naming',

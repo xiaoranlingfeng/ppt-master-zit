@@ -11,7 +11,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 from xml.etree import ElementTree as ET
 
-from hyperlink_contract import SHAPE_HYPERLINK_ATTR
+from hyperlink_contract import SHAPE_HYPERLINK_ATTR, anchor_wrapped_group, effective_top_level
 
 from pptx_animations import (
     ANIMATIONS,
@@ -27,6 +27,7 @@ from pptx_animations import (
     normalize_animation_effect_request,
     normalize_animation_trigger,
 )
+from pptx_sounds import validate_sound_payload
 from pptx_transitions import (
     normalize_transition_effect,
     normalize_transition_effect_request,
@@ -34,7 +35,7 @@ from pptx_transitions import (
 )
 from slide_roster import discover_slide_svgs
 
-from .drawingml.utils import SVG_NS, XLINK_NS
+from .drawingml.utils import SVG_NS
 from .pptx_package.narration import AUDIO_CONTENT_TYPES
 from .semantic_markers import is_static_page_frame
 
@@ -92,6 +93,7 @@ class GroupTarget:
     hidden_reason: str | None = None
     placeholder: str | None = None
     on_structured_page: bool = False
+    morph_staging: bool = False
 
 
 @dataclass(frozen=True)
@@ -217,39 +219,6 @@ def scan_root_primitives(svg_path: Path) -> dict[str, str]:
     return primitives
 
 
-_ANCHOR_OWN_ATTRIBUTES = frozenset((
-    'href',
-    f'{{{XLINK_NS}}}href',
-    'xlink:href',
-))
-
-
-def anchor_wrapped_group(elem: ET.Element) -> ET.Element | None:
-    """Return the single ``<g>`` a bare hyperlink anchor wraps, else ``None``.
-
-    ``<a href><g id>…</g></a>`` is the canonical whole-object link
-    (native-hyperlinks.md §2). The anchor carries only its target, so the
-    group inside is the page's real top-level unit: it stays the animation
-    anchor and the checker's grouping unit, and export attaches the click to
-    its leaves. An anchor with other attributes or several children is an
-    ordinary container.
-    """
-    if _tag_name(elem) != 'a':
-        return None
-    if any(attr not in _ANCHOR_OWN_ATTRIBUTES for attr in elem.attrib):
-        return None
-    visual = [child for child in elem if _tag_name(child) not in _NON_VISUAL_TAGS]
-    if len(visual) != 1 or _tag_name(visual[0]) != 'g':
-        return None
-    return visual[0]
-
-
-def effective_top_level(elem: ET.Element) -> ET.Element:
-    """Return the element a top-level scan should treat ``elem`` as."""
-    wrapped = anchor_wrapped_group(elem)
-    return elem if wrapped is None else wrapped
-
-
 def usable_animation_group_id(raw: str | None) -> str | None:
     """Return one nonblank SVG animation anchor verbatim, else ``None``."""
     return raw if raw and raw.strip() else None
@@ -259,6 +228,7 @@ def scan_svg_targets(
     svg_path: Path,
     *,
     include_hidden: bool = False,
+    for_playback: bool = False,
 ) -> tuple[list[GroupTarget], list[str]]:
     """Scan one SVG for top-level visible group ids and anonymous groups."""
     # The converter imports animation policy; defer this shared visibility scan.
@@ -307,8 +277,10 @@ def scan_svg_targets(
             chrome = semantic_static
         else:
             chrome = is_chrome_id(group_id)
+            # The scaffold can suggest an explicit title build. Playback
+            # excludes a chrome id until a sidecar names it.
             if (
-                chrome
+                not for_playback and chrome
                 and _names_title_block(group_id)
                 and _holds_page_title(child, page_reference_size)
             ):
@@ -323,6 +295,7 @@ def scan_svg_targets(
                 hidden_reason=hidden_reason,
                 placeholder=placeholder,
                 on_structured_page=root.get('data-pptx-layout') is not None,
+                morph_staging=child.get('data-pptx-morph-staging') == 'true',
                 has_hyperlink=(
                     wrapped_by_anchor
                     or raw_child.get(SHAPE_HYPERLINK_ATTR) is not None
@@ -435,6 +408,52 @@ def scan_project_targets(
     return targets_by_slide, anonymous_groups
 
 
+def advance_only_config(config: dict) -> dict:
+    """Keep inherited and per-slide dwell times when visual motion is off."""
+    def mapping(value: object) -> dict:
+        return value if isinstance(value, dict) else {}
+
+    def advance(scope: object) -> dict:
+        transition = mapping(mapping(scope).get('transition'))
+        if 'auto_advance' in transition:
+            return {'transition': {'auto_advance': transition['auto_advance']}}
+        return {}
+
+    return {
+        'defaults': advance(config.get('defaults')),
+        'slides': {
+            name: timing for name, slide in mapping(config.get('slides')).items()
+            if (timing := advance(slide))
+        },
+    }
+
+
+def resolve_animation_config_source(
+    project_path: Path,
+    requested_config: str | None,
+    *,
+    recorded_narration: bool,
+    no_animations: bool,
+    roundtrip: bool,
+) -> str | None:
+    """Resolve the animation sidecar selected for this export."""
+    if requested_config is not None or not recorded_narration or no_animations:
+        return requested_config
+
+    if roundtrip:
+        return (
+            'animations.json'
+            if (project_path / 'animations.json').is_file()
+            else None
+        )
+
+    canonical_exists = (project_path / 'animations.json').is_file()
+    narration_exists = (project_path / 'narration_animations.json').is_file()
+    if canonical_exists or narration_exists:
+        return 'narration_animations.json'
+    return None
+
+
 def default_config_path(project_path: Path) -> Path:
     return project_path / 'animations.json'
 
@@ -534,6 +553,53 @@ def animation_group_effect_entries(
             )
         entries.append((effect_path, effect_cfg))
     return tuple(entries)
+
+
+@dataclass(frozen=True)
+class AnimationEffectRow:
+    """One active sidecar row and its source address in export order."""
+
+    group_id: str
+    source_index: int
+    index: int | None
+    path: str
+    config: dict[str, Any]
+    effect: str
+
+
+def ordered_animation_effects(
+    group_ids: list[str],
+    slide_name: str,
+    groups: dict[str, Any],
+    slide_effect: str | None,
+) -> list[AnimationEffectRow]:
+    """Order rows by explicit or inherited order, then SVG and effect order."""
+    ordered: list[tuple[int, AnimationEffectRow]] = []
+    inherited_order = 0
+    for source_index, group_id in enumerate(group_ids):
+        group = groups.get(group_id, {})
+        if not isinstance(group, dict):
+            raise ValueError(f'animations.json group "{group_id}" must be an object')
+        path = (
+            f'slides[{json.dumps(slide_name, ensure_ascii=False)}]'
+            f'.groups[{json.dumps(group_id, ensure_ascii=False)}]'
+        )
+        entries = animation_group_effect_entries(group, path=path)
+        # The nearest numbered group sets the order, even when it decreases.
+        # For a lifecycle the last explicit row wins.
+        for effect_path, cfg in entries:
+            if 'order' in cfg:
+                order = cfg['order']
+                if isinstance(order, bool) or not isinstance(order, int) or order <= 0:
+                    raise ValueError(f'animations.json {effect_path}.order must be a positive integer')
+                inherited_order = order
+        for index, (effect_path, cfg) in enumerate(entries):
+            effect = normalize_animation_effect(cfg.get('effect', slide_effect))
+            if effect is not None:
+                ordered.append((cfg.get('order', inherited_order), AnimationEffectRow(
+                    group_id, source_index, index if 'effects' in group else None, effect_path, cfg, effect,
+                )))
+    return [row for _, row in sorted(ordered, key=lambda item: item[0])]
 
 
 def _animation_parameter_errors(
@@ -1052,6 +1118,15 @@ def resolve_morph_pairs(
     return tuple(pairs)
 
 
+def morph_group_overrides(pairs: tuple[MorphPair, ...]) -> dict[str, set[str]]:
+    """Include both Morph endpoints in the converter's addressable group set."""
+    overrides: dict[str, set[str]] = {}
+    for pair in pairs:
+        overrides.setdefault(pair.source_slide, set()).add(pair.source_group_id)
+        overrides.setdefault(pair.destination_slide, set()).add(pair.destination_group_id)
+    return overrides
+
+
 def validate_animation_config_errors(config: dict[str, Any]) -> list[str]:
     """Return fatal object-animation errors that must block export."""
     errors = _unknown_field_errors(
@@ -1471,9 +1546,19 @@ def _declared_animation_sounds(
     return tuple(sounds)
 
 
+def _sound_payload_errors(path: Path, label: str) -> list[str]:
+    try:
+        validate_sound_payload(path.read_bytes(), path.suffix)
+    except (OSError, ValueError) as exc:
+        return [f'animations.json {label} invalid sound {path}: {exc}']
+    return []
+
+
 def _animation_sound_path_errors(
     project_path: Path,
     config: dict[str, Any],
+    *,
+    check_payload: bool = True,
 ) -> list[str]:
     """Validate declared animation sound files against the project root."""
     errors: list[str] = []
@@ -1499,6 +1584,8 @@ def _animation_sound_path_errors(
                 f'animations.json {label} sound path is not a regular file: '
                 f'{sound_path}'
             )
+        elif check_payload:
+            errors.extend(_sound_payload_errors(sound_path, label))
     return errors
 
 
@@ -1536,6 +1623,8 @@ def _declared_transition_sounds(
 def _transition_sound_path_errors(
     project_path: Path,
     config: dict[str, Any],
+    *,
+    check_payload: bool = True,
 ) -> list[str]:
     """Validate transition sounds as project-contained WAV files."""
     errors: list[str] = []
@@ -1570,6 +1659,60 @@ def _transition_sound_path_errors(
                 f'animations.json {label} sound path is not a regular file: '
                 f'{resolved_path}'
             )
+        elif check_payload:
+            errors.extend(_sound_payload_errors(resolved_path, label))
+    return errors
+
+
+def _unreachable_entrances(rows: list[AnimationEffectRow]) -> list[str]:
+    """Find initially hidden groups whose only controllers are also hidden."""
+    first_seen: set[str] = set()
+    controllers: dict[str, set[str | None]] = {}
+    for row in rows:
+        entrance = row.effect in ANIMATION_MODES or ANIMATIONS[row.effect]['category'] == 'entrance'
+        if row.group_id not in first_seen:
+            first_seen.add(row.group_id)
+            if entrance:
+                controllers[row.group_id] = set()
+        if entrance and row.group_id in controllers:
+            trigger = row.config.get('trigger_shape')
+            controllers[row.group_id].add(trigger if isinstance(trigger, str) else None)
+
+    # An ordinary entrance or any reachable controller breaks the dependency.
+    hidden = set(controllers)
+    while reachable := {group for group in hidden if controllers[group] - hidden}:
+        hidden -= reachable
+    return sorted(hidden)
+
+
+def _morph_staging_errors(
+    targets_by_slide: dict[str, list[GroupTarget]],
+    pairs: list[MorphPair],
+    slides: dict[str, Any],
+    default_transition: str | None,
+    override_transition: bool,
+) -> list[str]:
+    """Require each staged endpoint to be paired on its own Morph transition."""
+    paired_from = {(pair.destination_slide, pair.source_group_id) for pair in pairs}
+    paired_to = {(pair.destination_slide, pair.destination_group_id) for pair in pairs}
+    errors: list[str] = []
+    order = list(targets_by_slide)
+    for source, destination in zip(order, order[1:]):
+        slide = slides.get(destination, {})
+        transition = slide.get('transition') if isinstance(slide, dict) else None
+        effect = default_transition
+        if not override_transition and isinstance(transition, dict):
+            effect = transition.get('effect', effect)
+        if effect != 'morph':
+            continue
+        for name, paired, side in ((source, paired_from, 'from'), (destination, paired_to, 'to')):
+            for target in targets_by_slide[name]:
+                if target.morph_staging and (destination, target.group_id) not in paired:
+                    errors.append(
+                        f'animations.json Morph staging group {name}/{target.group_id} '
+                        f'must be explicitly paired in slide "{destination}" morph.pairs '
+                        f'as "{side}"'
+                    )
     return errors
 
 
@@ -1579,6 +1722,8 @@ def validate_animation_config(
     config_path: str | None = None,
     *,
     svg_files: list[Path] | None = None,
+    default_transition: str | None = None,
+    override_transition: bool = False,
 ) -> list[str]:
     """Return sidecar-reference diagnostics for the selected SVG slides.
 
@@ -1586,15 +1731,18 @@ def validate_animation_config(
     :func:`validate_animation_config_errors`. Anonymous groups are warnings;
     references to invalid sound files, missing slides/groups, and structural
     targets are fatal at export call sites. Slides omitted from a sparse
-    sidecar inherit defaults.
+    sidecar inherit defaults. Export can supply a resolved deck transition
+    (including "none") and override per-slide effects with a CLI request.
     """
     if config is None:
         config = load_animation_config(project_path, config_path)
-    if not config:
+    if not config and default_transition != 'morph':
         return []
+    config = config or {}
 
-    warnings = _animation_sound_path_errors(project_path, config)
-    warnings.extend(_transition_sound_path_errors(project_path, config))
+    authored = not (project_path / ROUNDTRIP_AUTHORING_DIR).is_dir()
+    warnings = _animation_sound_path_errors(project_path, config, check_payload=authored)
+    warnings.extend(_transition_sound_path_errors(project_path, config, check_payload=authored))
     targets_by_slide, anonymous_groups = scan_project_targets(
         project_path,
         svg_files=svg_files,
@@ -1623,6 +1771,9 @@ def validate_animation_config(
     default_animation: dict[str, Any] = {'effect': 'none'}
     defaults = config.get('defaults', {})
     if isinstance(defaults, dict):
+        transition = defaults.get('transition')
+        if default_transition is None and isinstance(transition, dict):
+            default_transition = transition.get('effect')
         animation_value = defaults.get('animation', {})
         if isinstance(animation_value, dict):
             default_animation = resolve_slide_animation_config(
@@ -1755,11 +1906,31 @@ def validate_animation_config(
                         'use an ordinary animation or a separate trigger'
                     )
 
+        if authored and groups:
+            try:
+                rows = ordered_animation_effects(
+                    [target.group_id for target in slide_targets if target.group_id in groups],
+                    slide_name, groups, slide_animation.get('effect'),
+                )
+            except ValueError as exc:
+                warnings.append(str(exc))
+                continue
+            unreachable = _unreachable_entrances(rows)
+            if unreachable:
+                warnings.append(
+                    f'animations.json slide "{slide_name}" has an unreachable trigger_shape '
+                    f'entrance cycle affecting {", ".join(unreachable)}. '
+                    'Use an initially visible controller or a main-sequence entrance.'
+                )
+
     morph_pairs, morph_errors = _resolve_morph_pairs(
         list(targets_by_slide),
         config,
     )
     warnings.extend(morph_errors)
+    warnings.extend(_morph_staging_errors(
+        targets_by_slide, morph_pairs, slides, default_transition, override_transition,
+    ))
     root_primitives_by_slide: dict[str, dict[str, str]] = {}
     if morph_pairs:
         scan_files = svg_files
@@ -1833,7 +2004,11 @@ def _lock_structure_mode(project_path: Path) -> str | None:
     return mode.group(1).lower() if mode else None
 
 
-def build_scaffold(project_path: Path) -> dict[str, Any]:
+def _content_group_ids(targets: list[GroupTarget]) -> list[str]:
+    return [t.group_id for t in targets if not t.chrome and not t.hidden_reason]
+
+
+def build_scaffold(project_path: Path, *, auto_plan: bool = False) -> dict[str, Any]:
     """Build an editable animation override scaffold from current SVGs.
 
     Chrome groups are omitted — layer/slide-number placeholder semantics are
@@ -1841,7 +2016,8 @@ def build_scaffold(project_path: Path) -> dict[str, Any]:
     remains only for marker-free legacy SVGs. Listing static page framing in
     the scaffold would be pure noise. A ``defaults`` stub is emitted up front
     to remind the editor that deck-wide overrides exist and most pages should
-    inherit them.
+    inherit them. With auto_plan, stagger only the named, visible content
+    groups in SVG order. Leave unlisted targets and primitive fallbacks still.
     """
     transition_defaults = {
         'effect': 'fade',
@@ -1850,22 +2026,29 @@ def build_scaffold(project_path: Path) -> dict[str, Any]:
     }
     animation_defaults = {
         'effect': 'none',
-        'duration': 0.4,
-        'stagger': 0.5,
+        'duration': 0.5 if auto_plan else 0.4,
+        'stagger': 0.2,
         'trigger': 'after-previous',
     }
-    targets_by_slide, _anonymous = scan_project_targets(project_path)
+    # Validation checks duplicate ids even on hidden groups.
+    targets_by_slide, _anonymous = scan_project_targets(project_path, include_hidden=auto_plan)
+    if auto_plan and not targets_by_slide:
+        raise ValueError('No slide SVGs found. Author pages in svg_output/ before planning animations.')
     slides: dict[str, Any] = {}
     for slide_name, targets in targets_by_slide.items():
         _require_unique_target_ids(slide_name, targets)
-        groups: dict[str, Any] = {}
-        for target in targets:
-            if target.chrome:
-                continue
-            groups[target.group_id] = {}
-        slides[slide_name] = {
-            'groups': groups,
+        ids = _content_group_ids(targets)
+        # With Previous delays use the beat start, not the preceding row.
+        groups = {
+            group_id: {
+                'effect': 'entrance_fade',
+                'trigger': 'with-previous',
+                'order': index + 1,
+                'delay': index * 0.25,
+            } if auto_plan else {}
+            for index, group_id in enumerate(ids)
         }
+        slides[slide_name] = {'groups': groups}
     return {
         'version': 1,
         'defaults': {
@@ -1876,20 +2059,22 @@ def build_scaffold(project_path: Path) -> dict[str, Any]:
     }
 
 
-def build_group_listing(project_path: Path) -> tuple[list[str], list[str]]:
+def build_group_listing(
+    project_path: Path, *, include_hints: bool = False,
+) -> tuple[list[str], list[str]]:
     """Return one compact line per slide: ``<slide>: id1, id2, id3``.
 
     Chrome groups are excluded from the main list — matches ``build_scaffold``'s
     policy so the listing reflects ordinary overrides while surfacing explicit
     chrome, structural layers, hidden groups, and hyperlink-bearing groups
     (which cannot serve as ``trigger_shape`` click sources). Returns
-    ``(lines, anonymous_warnings)``.
+    ``(lines, anonymous_warnings)``. The CLI adds advisory granularity hints.
     """
     targets_by_slide, anonymous = scan_project_targets(project_path, include_hidden=True)
     lines: list[str] = []
     for slide_name, targets in targets_by_slide.items():
         _require_unique_target_ids(slide_name, targets)
-        ids = [t.group_id for t in targets if not t.chrome and not t.hidden_reason]
+        ids = _content_group_ids(targets)
         chrome_ids = [
             t.group_id
             for t in targets
@@ -1920,6 +2105,13 @@ def build_group_listing(project_path: Path) -> tuple[list[str], list[str]]:
             line += f'  [hyperlink, not valid trigger_shape: {", ".join(hyperlink_ids)}]'
         if hidden_ids:
             line += f'  [hidden, not exported: {", ".join(hidden_ids)}]'
+        if include_hints:
+            if not ids:
+                line += '  [hint: no-groups]'
+            elif len(ids) == 1:
+                line += '  [hint: single-group]'
+            elif len(ids) > 12:
+                line += f'  [hint: fragmented({len(ids)})]'
         lines.append(line)
     return lines, anonymous
 
@@ -1929,6 +2121,7 @@ def write_scaffold(
     output_path: str | None = None,
     *,
     force: bool = False,
+    auto_plan: bool = False,
 ) -> Path:
     """Write ``animations.json`` scaffold and return its path."""
     if output_path:
@@ -1940,7 +2133,7 @@ def write_scaffold(
     if path.exists() and not force:
         raise FileExistsError(f'Animation config already exists: {path}')
 
-    scaffold = build_scaffold(project_path)
+    scaffold = build_scaffold(project_path, auto_plan=auto_plan)
     path.write_text(
         json.dumps(scaffold, ensure_ascii=False, indent=2) + '\n',
         encoding='utf-8',

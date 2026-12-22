@@ -53,6 +53,7 @@ configure_utf8_stdio()
 
 # Import finalize helpers from the internal package.
 sys.path.insert(0, str(Path(__file__).parent))
+from pptx_to_svg.preset_shorthand import reject_preset_shorthands  # noqa: E402
 from resource_paths import icon_dir_for_project  # noqa: E402
 from svg_finalize.align_embed_images import (
     align_and_embed_images_in_svg,
@@ -60,6 +61,7 @@ from svg_finalize.align_embed_images import (
     count_office_vector_refs_in_svg,
 )
 from svg_finalize.embed_icons import process_svg_file as embed_icons_in_file
+from svg_finalize.icon_contract import preset_markers, reject_icon_presets, require_inlined_icons
 from svg_to_pptx.geometry_properties import (
     GeometryStyleError,
     materialize_inline_geometry_in_file,
@@ -68,6 +70,7 @@ from svg_to_pptx.use_expander import (
     UseExpansionError,
     expand_local_use_references_in_file,
 )
+from svg_xml import reject_fragment_stubs
 
 
 class FlattenTextResult(Enum):
@@ -174,6 +177,14 @@ def _publish_candidate_directory(candidate_dir: Path, output_dir: Path) -> None:
     finally:
         if not preserve_backup:
             shutil.rmtree(transaction_dir, ignore_errors=True)
+
+
+def _read_svg(svg_file: Path) -> ET.Element:
+    """Parse an unpublished SVG, reporting the offending filename on failure."""
+    try:
+        return ET.parse(svg_file).getroot()
+    except ET.ParseError as exc:
+        raise ValueError(f"{svg_file.name}: invalid SVG XML: {exc}") from exc
 
 
 def _process_candidate_directory(
@@ -402,6 +413,12 @@ def finalize_project(
     try:
         try:
             shutil.copytree(svg_output, candidate_dir, dirs_exist_ok=True)
+            slide_presets = {}
+            for svg_file in candidate_dir.glob('*.svg'):
+                root = _read_svg(svg_file)
+                reject_fragment_stubs(root, source=svg_file.name)
+                reject_preset_shorthands(root, source=svg_file.name)
+                slide_presets[svg_file] = preset_markers(root)
             candidate_ready = _process_candidate_directory(
                 candidate_dir,
                 options=options,
@@ -411,14 +428,19 @@ def finalize_project(
                 image_scale=image_scale,
                 icons_dir=icons_dir,
             )
+            if not candidate_ready:
+                return False
+            # Resource inlining can introduce geometry absent from the source.
+            for svg_file in candidate_dir.glob('*.svg'):
+                root = _read_svg(svg_file)
+                reject_icon_presets(root, source=svg_file.name, existing=slide_presets.get(svg_file))
+                if options.get('embed_icons'):
+                    require_inlined_icons(root, source=svg_file.name)
         except Exception as exc:
             safe_print(
                 f"[ERROR] SVG finalization failed before publish: {exc}",
                 file=sys.stderr,
             )
-            return False
-
-        if not candidate_ready:
             return False
 
         try:

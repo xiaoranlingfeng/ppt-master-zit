@@ -2,8 +2,8 @@
 
 > **Design boundary**: keep provider credentials explicit, keep in-pipeline
 > acquisition manifest-driven, and treat external image references as authoring
-> inputs while delivery writes self-contained SVG previews and native PPTX
-> media.
+> inputs. Delivery embeds media in the native PPTX and can produce separate
+> SVG previews.
 
 Image tools cover prompt-based AI generation, web image search, image inspection,
 and Gemini watermark removal. Native formula authoring belongs to the SVG
@@ -12,7 +12,7 @@ pipeline, not the image pipeline.
 ## Legacy standalone `latex_render.py`
 
 This retained standalone utility renders a user-authored
-`images/formula_manifest.json` to PNG. Neither Default nor Quick Generate calls
+`images/formula_manifest.json` to PNG. Neither Generate mode calls
 it, and new projects do not create formula manifests or formula images. The
 supported generated-deck path authors a native formula marker in SVG and lets
 `svg_to_pptx.py` compile its LaTeX payload to editable PowerPoint OMML.
@@ -29,16 +29,14 @@ compatibility fallback for Keynote, WPS, LibreOffice, or another client.
 
 Unified image generation entry point.
 
-This script is the **Path A** API/proxy executor for generated images. Default
-Generate checks `design_spec.md §I / AI Image Acquisition Path` before manifest
-mode: only `api` / `auto` permits Path A; a missing or unknown value fails
-closed and returns to Step 4 recovery. Quick Generate has no Design Spec: use
-the explicit active-context path when supplied, otherwise `auto` selects the
-A → B chain defined in
-[`image-generator.md`](../../references/image-generator.md) §7 without asking;
-exhausted automation triggers Quick's no-AI replan rather than Offline Manual.
-In either profile, `host-native` uses the host image tool directly and an
-explicit `manual` choice uses the read-only Markdown sidecar.
+This script is the **Path A** API/proxy executor for generated images.
+Quick Mode uses the explicit path in active context or defaults to `auto`.
+If the A → B chain in [`image-generator.md`](../../references/image-generator.md) §7
+fails, it replans without AI images and continues without a manual stop.
+Guided Mode checks `design_spec.md §I / AI Image Acquisition Path` before
+manifest mode. Only `api` or `auto` permits Path A. A missing or unknown value
+returns to Step 4 recovery. In either mode, `host-native` uses the host image
+tool directly and an explicit `manual` choice uses the read-only Markdown sidecar.
 
 ```bash
 python3 scripts/image_gen.py "A modern futuristic workspace"
@@ -47,9 +45,9 @@ python3 scripts/image_gen.py "Concept car" -o projects/demo/images
 python3 scripts/image_gen.py --list-backends
 ```
 
-Backends are grouped into Core / Extended / Experimental tiers. Run `python3 scripts/image_gen.py --list-backends` for the current list.
+Backends are grouped into Core / Extended / Experimental tiers. Run `python3 scripts/image_gen.py --list-backends` for the current list. Both `--backend` and `IMAGE_BACKEND` accept names and aliases case-insensitively.
 
-`--aspect_ratio` and manifest `aspect_ratio` accept any positive `W:H`, decimals included (`1.85:1`); only a malformed value fails before any request. A ratio never fails a request: each backend outputs the nearest size its model allows and prints `Ratio: requested … -> output …` when the output differs by more than 1%; the manifest keeps the requested ratio and downstream placement crops to it. Backends whose models take free width and height (OpenAI GPT Image 2/2.5, MiniMax, Qwen, Volcengine, Zhipu, Tencent) keep their listed size for a listed ratio and fit any other ratio or tier to the model's official limits (`fit_size` in `backend_common.py`), at the tier's 1:1 pixel budget, clamping a ratio beyond the model's maximum. Backends with a fixed ratio set (Gemini, OpenRouter, fal, BFL, Ideogram, Replicate, Stability, ModelScope, SiliconFlow) send their nearest listed ratio. The default Gemini model, `gemini-nano-banana-3` (like `gemini-nano-banana-2.1`), takes `1:1 1:4 1:8 2:3 3:2 3:4 4:1 4:3 4:5 5:4 8:1 9:16 16:9 21:9` (including extreme ratios, no `3:1`) at `1K/2K/4K`, but not `512px`. `gemini-3.1-flash-image` retains the same ratios and also supports `512px`; `gemini-2.5-flash-image` takes only `1:1 2:3 3:2 3:4 4:3 4:5 5:4 9:16 16:9 21:9` at `1K`.
+`--aspect_ratio` and manifest `aspect_ratio` accept any positive `W:H`, decimals included (`1.85:1`); only a malformed value fails before any request. A ratio never fails a request: each backend outputs the nearest size its model allows and prints `Ratio: requested … -> output …` when the output differs by more than 1%; the manifest keeps the requested ratio and downstream placement crops to it. Backends whose models take free width and height (OpenAI GPT Image 2/2.5, MiniMax, Qwen Image 2.0 Pro, Volcengine, Zhipu, Tencent) keep their listed size for a listed ratio and fit any other ratio or tier to the model's official limits (`fit_size` in `backend_common.py`), at the tier's 1:1 pixel budget, clamping a ratio beyond the model's maximum. Backends with a fixed ratio set (Gemini, OpenRouter, fal, BFL, Ideogram, Replicate, Stability, ModelScope, SiliconFlow) send their nearest listed ratio. The default Gemini model, `gemini-nano-banana-3` (like `gemini-nano-banana-2.1`), takes `1:1 1:4 1:8 2:3 3:2 3:4 4:1 4:3 4:5 5:4 8:1 9:16 16:9 21:9` (including extreme ratios, no `3:1`) at `1K/2K/4K`, but not `512px`. `gemini-3.1-flash-image` retains the same ratios and also supports `512px`; `gemini-2.5-flash-image` takes only `1:1 2:3 3:2 3:4 4:3 4:5 5:4 9:16 16:9 21:9` at `1K`.
 
 Backend selection:
 
@@ -57,7 +55,7 @@ Backend selection:
 python3 scripts/image_gen.py "A cat" --backend openai
 python3 scripts/image_gen.py "A cinematic portrait" --backend minimax
 python3 scripts/image_gen.py "A product launch hero image" --backend qwen
-python3 scripts/image_gen.py "科技感背景图" --backend zhipu
+python3 scripts/image_gen.py "A technology-themed background" --backend zhipu
 python3 scripts/image_gen.py "A product KV in cinematic style" --backend volcengine
 python3 scripts/image_gen.py "A mountain landscape" --backend tencent
 ```
@@ -71,7 +69,7 @@ Configuration sources:
    - Clone repo root
    - `~/.ppt-master/.env`
 
-The active backend must always be selected explicitly via `IMAGE_BACKEND`.
+Select a backend explicitly with `IMAGE_BACKEND` or override it with `--backend`.
 
 Example `.env`:
 
@@ -143,8 +141,6 @@ Use provider-specific keys only (e.g. `GEMINI_API_KEY`, `OPENAI_API_KEY`). See `
 
 `IMAGE_API_KEY`, `IMAGE_MODEL`, and `IMAGE_BASE_URL` are intentionally unsupported.
 
-If you keep multiple providers in one `.env` or environment, `IMAGE_BACKEND` must explicitly select the active provider.
-
 Recommendation:
 - Default to the Core tier for routine PPT work
 - Use Extended only when you need a specific model style
@@ -169,6 +165,58 @@ Volcengine serves Seedream through two gateways whose keys are not interchangeab
 | LAS | `LAS_API_KEY` | `https://operator.las.cn-beijing.volces.com/api/v1` | `doubao-seedream-4-5-251128` |
 
 Without `VOLCENGINE_BASE_URL`, the backend uses LAS only when `LAS_API_KEY` is the sole key set, and Ark otherwise; it sends the key that matches the chosen gateway first, with `VOLCENGINE_API_KEY` as the shared fallback. `VOLCENGINE_MODEL` accepts Seedream 5.0 pro, 5.0 flash (`doubao-seedream-5-0-flash-260915`), and 4.5. Seedream 5.0 pro / flash allow 921,600–4,624,220 total pixels, so a `4K` request outputs the largest legal size near 2K. Ark is retiring Seedream 4.5 ([deprecation notice](https://docs.volcengine.com/docs/ark/model-deprecation-notice)).
+
+### Alibaba Cloud Model Studio / DashScope
+
+Select `qwen` or any of its aliases (`alibaba`, `dashscope`, `bailian`). This example uses a Beijing key.
+
+```env
+IMAGE_BACKEND=qwen
+QWEN_REGION=cn
+QWEN_MODEL=qwen-image-3.0
+QWEN_API_KEY=your-beijing-key
+```
+
+`QWEN_API_KEY` takes precedence over `DASHSCOPE_API_KEY`. Use a key issued for the selected region and workspace. The image backend sends requests to one endpoint and never probes another region. On a 401, check the reported host and region against the key and any URL override.
+
+| `QWEN_REGION` ID | Aliases | Shared host |
+|---|---|---|
+| `cn-beijing` | `cn`, `beijing` | `dashscope.aliyuncs.com` |
+| `ap-southeast-1` (default) | `sg`, `intl`, `singapore` | `dashscope-intl.aliyuncs.com` |
+| `us-east-1` | `us`, `virginia` | `dashscope-us.aliyuncs.com` |
+| `cn-hongkong` | `hk`, `hongkong` | `cn-hongkong.dashscope.aliyuncs.com` |
+| `eu-central-1` | `de`, `frankfurt` | Dedicated endpoint only |
+| `ap-northeast-1` | `jp`, `tokyo` | Dedicated endpoint only |
+
+The backend checks these settings in order.
+
+1. `QWEN_BASE_URL` overrides both region and workspace. Supply a base URL, a URL ending in `/api/v1`, or a full generation endpoint.
+2. Set **both** `QWEN_REGION` and `QWEN_WORKSPACE_ID` for `https://{WorkspaceId}.{RegionId}.maas.aliyuncs.com`. The workspace ID must be a single DNS label. Frankfurt and Tokyo require this pair or an explicit URL.
+3. A region alone selects its shared host. Without a region or URL, the backend uses `https://dashscope-intl.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation` and warns if a workspace ID was supplied on its own. All hosts use the same synchronous generation path. These settings do not change the TTS endpoint.
+
+The manifest item's `model` overrides `--model`, then `QWEN_MODEL`, then the default `qwen-image-3.0`. Only the following IDs are accepted. Select one of them to migrate a retired model or an unsupported snapshot.
+
+| Models | Output pixel budget and aspect ratio | Single reference image |
+|---|---|---|
+| `qwen-image-3.0`, `qwen-image-3.0-pro`, `qwen-image-2.1-pro`, `qwen-image-2.1-turbo` | 512²–2048², up to 8:1. The 3.0 Pro `1K` tier is capped at 2,250,000 pixels to stay within its billing tier. | Up to 10 MB, each edge 1–8000 px, up to 10:1 |
+| `qwen-image-2.0-pro` | Original size presets and fallback, including 1536×1536 at `1K` square | Up to 10 MB. The backend uses the recommended 384–3072 px per edge. |
+| `wan2.7-image-pro`, `wan2.7-image` | 768²–2048², up to 8:1. Pro text-to-image allows up to 4096². | Up to 20 MB, each edge 240–8000 px, up to 8:1, no alpha channel |
+| `z-image-turbo` | 512²–2048², local ratio limit of 4:1 | Text-to-image only |
+
+Ratios in the table are long edge to short edge. For new models, the backend fits the tier's area to the model limits and rounds dimensions to multiples of 16. A `4K` edit on Wan Pro therefore uses at most 2048² pixels.
+
+```bash
+python3 scripts/image_gen.py "Move the chair beside the window" --backend bailian \
+  --model qwen-image-2.1-pro --ref room.png --aspect_ratio 16:9 -f edited.png
+```
+
+Use `--reference-image` (`--ref`) for one local file or `reference_image` for a filename beside the manifest. A row can reference an earlier result from a different model. The backend checks the actual format and sends a Base64 image data URI before the edit instruction. [Qwen](https://help.aliyun.com/zh/model-studio/qwen-image-generation-and-editing-api-reference) and [Qwen 2.0 Pro](https://help.aliyun.com/zh/model-studio/qwen-image-edit-api) accept JPEG, PNG, BMP, TIFF, WebP and GIF. For [Wan 2.7](https://help.aliyun.com/zh/model-studio/wan-image-generation-and-editing-api-reference), use JPEG, PNG, BMP or WebP and flatten any alpha channel first. This backend does not expose `--background`.
+
+- `QWEN_WATERMARK` defaults to `false` on Qwen and Wan. Z-Image omits it.
+- `QWEN_PROMPT_EXTEND` defaults to `true` on Qwen and `false` on Z-Image. Enabling it for Z-Image can increase the cost. Wan omits it.
+- `QWEN_SEED` is optional and accepts integers from 0 through 2147483647.
+
+The backend saves the first image across all response choices, whether returned inline or as a temporary URL. Once a URL is available, only the download is retried, including on a download 429. A later manual rerun of a failed row makes a new generation request and may incur another charge.
 
 ### Animated GIF output (OpenAI only)
 
@@ -260,9 +308,9 @@ the highest measured tolerance, while content reaching a cell edge still fails.
 
 ## `image_treat.py`
 
-Create a non-destructive PNG derivative from one bitmap already prepared under
-`<project_path>/images/`. Use this only when a slide needs a baked bitmap effect;
-crop, mask, rotation, mirror, opacity, shadow, scrim, outline, and overlap remain
+Create a non-destructive PNG or opaque JPEG derivative from one raster bitmap already prepared under
+`<project_path>/images/` (SVG inputs are unsupported; choose a PNG parent when downstream pixel treatment is planned). Use this only when a slide needs a deterministic pre-cropped focal aspect (`--crop-aspect` / `--focal`) or a baked bitmap effect;
+ordinary `<clipPath>` / `slice` cropping, mask, rotation, mirror, opacity, shadow, scrim, outline, and overlap remain
 native SVG/PPT treatments. This tool does not perform semantic background
 removal: use `slice_images.py --alpha --bg <key> --strict-alpha` for flat-color
 keys (a pure red/green/blue key also recovers soft alpha and removes spill from
@@ -286,7 +334,14 @@ registered subject/base layers.
 
 ```bash
 python3 scripts/image_treat.py projects/demo hero.jpg \
-  --output hero_soft.png --brightness 0.9 --contrast 1.1 --blur 12
+  --output banner.png --crop-aspect 920x228 --focal 0.5,0.25 --fit 920x228
+
+python3 scripts/image_treat.py projects/demo bridge.png \
+  --output cover_bg.jpg --canvas-extend 16:9:#161614:right \
+  --edge-fade left:#161614:0.35-0.68 --vignette 0.25 --fit 2560x1440
+
+python3 scripts/image_treat.py projects/demo hero.jpg \
+  --output hero_soft.png --brightness 0.9 --contrast 1.1 --warmth 0.12 --blur 12
 
 python3 scripts/image_treat.py projects/demo hero.jpg \
   --output hero_duotone.png --duotone "#14213D" "#FCA311"
@@ -295,28 +350,22 @@ python3 scripts/image_treat.py projects/demo title_art.png \
   --output title_art_fit.png --fit 920x228
 ```
 
-Supported operations are brightness, contrast, desaturation/grayscale,
-duotone, Gaussian blur, and `--fit WxH` (downscale to fit inside a pixel
-box, aspect ratio and alpha preserved; never upscales). They compose in a
-fixed order: brightness → contrast → tone treatment → blur → fit. For a cropped
-(cover) placement, pass the size the uncropped image takes when it covers the
-slot: a 1776x592 source cropped into a 920x228 slot takes `--fit 920x307`;
-`--fit 920x228` would leave 684x228 and force an upscale. Desaturation, grayscale, and duotone are
-mutually exclusive. At least one option must produce a real change; animated
-sources are rejected rather than reduced to one frame, while a camera
-multi-picture JPEG (MPO) contributes its primary frame.
-Before treatments, 16-bit grayscale uses the same depth normalization as
-[`slice_images.py`](#slice_imagespy), including for a `--fit`-only derivative.
+Supported operations are focal-point aspect cropping (`--crop-aspect W:H|WxH`, optional `--focal FX,FY` with `0 <= FX,FY <= 1`, default `0.5,0.5`, clamping to the largest unscaled matching rectangle inside source bounds), brightness (`--brightness`), contrast (`--contrast`), subtle color-temperature shift (`--warmth` in `[-1.0, 1.0]`, mutually exclusive with `--grayscale`/`--duotone`), uniform color wash (`--tint #RRGGBB:STRENGTH`, mutually exclusive with `--grayscale`/`--duotone`), desaturation/grayscale/duotone, Gaussian blur (`--blur`), non-cropping canvas extension (`--canvas-extend WxH|W:H:#RRGGBB|transparent[:left|right|top|bottom|center]`, never crops — safe on `no-crop` originals), repeatable smoothstep directional edge fading (`--edge-fade left|right|top|bottom:#RRGGBB|transparent:SPAN|START-END`, measured inward from the named edge; multiple sides compose cleanly without overwriting seams), elliptical edge darkening (`--vignette` in `(0, 1]`), and `--fit WxH` (downscale to fit inside a pixel box, aspect ratio and alpha preserved; never upscales). After EXIF orientation and 16-bit depth normalization, operations compose in a fixed order: focal aspect crop → brightness → contrast → warmth → tint → desaturate/grayscale/duotone → blur → canvas-extend → edge-fade → vignette → fit. `--focal` requires `--crop-aspect`. For an uncropped cover placement, pass the size the uncropped image takes when it covers the slot: a 1776x592 source cropped into a 920x228 slot takes `--fit 920x307`; `--fit 920x228` would leave 684x228 and force an upscale (or pair `--crop-aspect 920x228 --focal 0.5,0.5 --fit 920x228` to produce an exact pre-cropped strip). Desaturation, grayscale, and duotone are mutually exclusive. At least one treatment option must be supplied; animated sources are rejected rather than reduced to one frame, while a camera multi-picture JPEG (MPO) contributes its primary frame.
 
 Both input and output are bare filenames directly under `images/`; output must
-be a new `.png` file, or a new `.jpg` file when the source is opaque (a
-photograph downscaled with `--fit` keeps its weight in check that way; a
-source with transparency is refused for `.jpg`). The tool keeps the EXIF-corrected display dimensions,
-leaves any alpha mask unchanged, and never overwrites the source or an existing
-derivative. If `images/image_sources.json` contains the source filename, the
-new record inherits that legal provenance and records `derived_from` plus the
-ordered `treatments`. Run `analyze_images.py` after all planned derivatives are
-ready so the inventory reflects the files that SVG authoring will consume.
+be a new `.png` file, or a new `.jpg` file when the **post-crop visible region** is opaque (a
+photograph cropped/downscaled with `--crop-aspect` or `--fit` keeps its weight in check that way; a
+post-crop region containing transparency is refused for `.jpg`). The tool applies EXIF orientation before
+cropping/resizing, preserves the post-crop alpha channel in PNG (resampled with `--fit` when downscaled),
+and never overwrites the source or an existing
+derivative. Under an inter-process directory write lock, `image_treat.py` always records the child's
+`derived_from` parent and ordered `treatments` in `images/image_sources.json` (creating the file if
+needed, and inheriting legal provenance/attribution whenever the source already has an entry).
+Derivatives may be prepared upfront or created on the fly during SVG authoring and post-preview polish:
+`svg_quality_checker.py` validates recorded derivatives against the approved parent without requiring
+edits to `design_spec.md` or `spec_lock.md`, enforces parent attribution inheritance, and blocks
+`--crop-aspect` derivatives whose parent has `crop=no-crop`. Run `analyze_images.py` after upfront
+batch preparation so the CSV inventory reflects upfront files.
 
 ## `image_ocr.py`
 
@@ -384,8 +433,8 @@ the largest block (and only the first within 85% of it) takes `--title-font`
 and the group id `title`. When the stack's first family is monospace (Consolas, Courier, Menlo, `*Mono*`), `text-layer` recomputes each block's size with 0.55 em per non-CJK glyph instead of using `font_size`. Each group's `data-pptx-bounds` spans the estimated
 glyph extent plus a 4 px margin, widened rightward to the nearest zone on its
 right or to 8 px inside the canvas; remaining overlaps are split at the
-midpoint, top/bottom only for genuinely stacked zones and left/right otherwise. The generated page runs through the Quick final checker
-like any page; weight, emphasis runs, and alignment other than left-aligned
+midpoint, top/bottom only for genuinely stacked zones and left/right otherwise. The generated page runs through the Quick Mode final checker.
+Weight, emphasis runs, and alignment other than left-aligned
 are not inferred and are added by hand when the source shows them.
 
 ## `image_layers.py`
@@ -480,7 +529,7 @@ python3 scripts/image_search.py "offshore wind farm" \
   --orientation landscape -o projects/demo/images
 ```
 
-For multiple web rows, `--batch images/image_queries.json` searches them concurrently (modest default, `--concurrency N` / `IMAGE_SEARCH_CONCURRENCY` to tune) instead of one call per row — the web sister of `image_gen.py --manifest`. Schema and status semantics: [`image-searcher.md`](../../references/image-searcher.md) §5.
+Use `--batch images/image_queries.json` to search outstanding provider rows concurrently or to reconcile selected originals. Follow [`image-searcher.md`](../../references/image-searcher.md) §§2, 5 for subject selection and review.
 
 Providers (Pexels / Pixabay are tried first when keyed; Openverse and Wikimedia are zero-config fallbacks):
 
@@ -513,7 +562,7 @@ deduplicated before ranking.
 License filter:
 
 - **Default**: search all providers with `cc0,pdm,pexels,pixabay,cc by,cc by-sa` allowed together. The chosen image may be `no-attribution` or `attribution-required`; Executor adds an inline credit only when needed.
-- `--strict-no-attribution` restricts the search to `cc0,pdm,pexels,pixabay` — useful for full-bleed hero images or templates that cannot host a credit element.
+- `--strict-no-attribution` accepts only `no-attribution` across search, promotion and direct downloads. A query row's boolean `strict_no_attribution` can tighten any of these paths. A row set to `false` cannot relax the CLI flag. A strict rerun also rechecks previously sourced licenses.
 
 Pin a provider, refuse attribution, or override the manifest path:
 
@@ -529,23 +578,20 @@ python3 scripts/image_search.py "abstract gradient" \
   -o projects/demo/images
 ```
 
-Suitability & manual replacement (a web top hit is metadata-relevant, not guaranteed visually right):
+**Provider selection and review**
 
 - By default only the best match is downloaded, plus a downscaled review copy at `images/.review/<stem>.jpg` (the placed asset stays full-resolution). A downloaded camera multi-picture JPEG (MPO, common among Commons originals) is rewritten as its primary frame before validation so every later consumer sees a single-frame JPEG. An original above Pillow's decompression-warning size (about 89.5 megapixels) is first reduced by the smallest power of two that fits, keeping format, EXIF, and ICC data, so later readers neither warn nor decode hundreds of megabytes.
 - For exact subjects (landmarks, people, companies, products), use `--require-terms` or batch `required_terms` so visually plausible but wrong metadata is rejected before ranking. Example: `--require-terms Chongqing --require-terms "Jiefangbei|Liberation Monument"`. Keep proper-name / geography anchors; do not broaden to generic terms like `canyon`, `stone pillar`, or `ancient town` just to improve coverage.
 - When the current Generate agent can inspect images, use `--save-candidates`. The tool saves only the first ranked page of review-eligible provider previews (**8 by default**), writes `candidates/<stem>/review_sheet.jpg`, and leaves the target image and `image_sources.json` untouched. Standalone CLI use remains best-only unless this flag is explicit.
 - Compare the thumbnail set against the active Reference/Crop Policy. Only after one passes, run `--promote candidate_03.jpg --filename <name>.jpg`; this downloads and validates exactly that original. In batch mode, pass the same `--batch images/image_queries.json` so `Needs-Selection` becomes `Sourced`.
-- If no thumbnail passes and `has_more_candidates` is true, fetch `--candidate-page 2` with the same query and filename — the pool's saved `required_terms`, `query_variants`, orientation, and minimum dimensions are inherited unless given again, and a changed query is refused as a page continuation (start a new page-1 pool instead). In batch mode pass `--candidate-page 2` to rerun every `Needs-Selection` row at that page, or set one row's `candidate_page` to `next_candidate_page` and reset only it to `Pending`. Candidate numbering continues at 9, earlier pages stay in `candidates.json` (`saved_pages`) so any saved thumbnail remains promotable, and no original is downloaded. Only after the pool is exhausted should you materially change the identity wording, viewpoint, translation, alias, or disambiguator and generate a fresh pool.
+- Follow the [`image-searcher.md`](../../references/image-searcher.md) §5 replacement ladder on `no-pass`. Off-subject sheets stop as `pool-exhausted`. Use `--candidate-page 2` only for `next-page` when on-subject hits failed framing, crop or quality and `has_more_candidates` is true.
+- Keep the same query and filename. Single-query continuation inherits saved `required_terms`, `query_variants`, orientation and minimum dimensions unless overridden. A changed query requires a new page-1 pool. Batch `--candidate-page 2` advances every `Needs-Selection` row. For mixed outcomes copy each eligible row's `next_candidate_page` to `candidate_page` and reset only that row to `Pending`. Page 2 starts at rank 9. Earlier thumbnails in `candidates.json` (`saved_pages`) remain promotable without downloading originals.
 - Without multimodal inspection, omit `--save-candidates`. Best-only mode rejects visual-verification-required near matches, accepts only a strict metadata candidate, downloads one original, and records `selection_method: metadata-ranked`; if metadata cannot prove the entity or the active visual requirement, use `Needs-Manual` rather than claiming visual confirmation.
-- `--from-url <url> --filename <name>.jpg` downloads a user-chosen image URL and replaces the target (recorded `license_tier: manual`) — the model-agnostic manual path; works even without a multimodal model.
-
-Full review / escalation flow: [`image-searcher.md`](../../references/image-searcher.md) §5.
 
 Output:
 
 - `--save-candidates`: thumbnail-only `candidates/<stem>/candidates.json`, at most 8 provider previews by default, and `review_sheet.jpg`; no target image or provenance entry. `--candidate-page N` advances through the ranked pool while keeping earlier pages' entries in `candidates.json`; `--max-candidates 0` explicitly dumps all candidates for exceptional debugging
-- Best-only / `--promote`: one original saved to the specified output directory (auto-converts webp → jpg via Pillow when the filename extension demands)
-- Best-only / `--promote`: `image_sources.json` manifest with full provenance (provider, license, license_tier, author, source URL, dimensions, attribution_text)
+- Best-only, promotion and `--from-url` save the original to the output directory and record provenance in `image_sources.json`. Pillow converts WebP to JPEG when the filename requires it.
 - Manifest is idempotent on `filename` and written atomically; damaged existing provenance blocks replacement
 
 Allowed licenses (default): CC0, Public Domain, Pexels License, Pixabay Content License, CC BY, CC BY-SA. Auto-rejected: CC BY-NC, CC BY-ND, CC BY-NC-SA, CC BY-NC-ND, all rights reserved, unknown.
@@ -556,21 +602,72 @@ The full role-level reference (intent → query translation, on-slide attributio
 
 | Parameter | Default | Description |
 |---|---|---|
-| `query` (positional, required) | — | Simplified internally |
+| `query` (positional) | — | Required for single searches, simplified internally |
 | `--query-variant` | — | Repeatable alias/translation; batch rows use `query_variants` |
-| `--filename` (required) | — | Output filename matching the resource list |
+| `--filename` | — | Output filename matching the resource list, supplied per item in batches |
 | `-o / --output` | `.` | Output directory; manifest defaults to `<output>/image_sources.json` |
 | `--slide`, `--purpose`, `--orientation` | `""`, `""`, `any` | Recorded slide id; `background` / `hero` / `side` / `accent`; `landscape` / `portrait` / `square` |
 | `--min-width / --min-height` | `1200 / 800` | Downloaded-pixel floors; `--from-url` honors explicit lower overrides |
 | `--provider` | chain | Pin one provider |
-| `--strict-no-attribution` | off | Refuse CC BY / CC BY-SA |
+| `--strict-no-attribution` | off | Exclude credit-required and unverified sources |
 | `--require-terms` | — | Repeatable identity gate; comma separates groups, `A|B` aliases |
 | `--save-candidates` | off | Thumbnail mode: one ranked page of previews plus `review_sheet.jpg`, no original |
 | `--max-candidates` | `8` | Page size; `0` = complete pool, debugging only |
 | `--candidate-page` | `1` | Ranked page; page 2 starts at rank 9. Single-query continuation inherits the saved pool request; batch reruns every `Needs-Selection` row at that page |
 | `--promote <candidate>` | — | Download exactly one selected original, enforce gates, write provenance |
-| `--from-url <url>` | — | Manual replacement recorded as `license_tier: manual`; works without vision |
-| `--manifest <path>` | `images/image_queries.json` | Override the manifest path |
+| `--promote-batch <file or ->` | — | Promote reviewed selections from JSON or stdin |
+| `--from-url <url>` | — | Download one directly selected public HTTP(S) image into `--filename` |
+| `--referer <url>` | — | Public HTTP(S) `Referer` header (`--from-url` only) |
+| `--source-page <url>` | — | Public provenance page URL stored in `source_page_url` (`--from-url` only; sends no `Referer`) |
+| `--author <str>` | `""` | Creator or credited organization (`--from-url` only) |
+| `--license <str>` | omitted | Explicit license name for `classify_license()` (`--from-url` only) |
+| `--license-url <url>` | `""` | Public HTTP(S) terms URL stored in `license_url` (`--from-url` only) |
+| `--attribution <text>` | `""` | Named credit for `attribution_text` (`--from-url` only) |
+| `--archival` | off | Lower `--from-url` minimum dimensions to `320×240` (explicit `--min-width`/`--min-height` override per axis) |
+| `--manifest <path>` | `<output>/image_sources.json` | Override the provenance path |
+| `--batch <path>` | — | Search a query manifest or reconcile selected rows with `--promote`, `--promote-batch` or `--from-url` |
+
+### Direct URLs
+
+```bash
+python3 scripts/image_search.py --from-url https://images.example.org/257.jpg \
+  --filename mural.jpg --batch images/image_queries.json -o images \
+  --source-page https://museum.example.org/objects/257 --author "Museum Archive" \
+  --license "CC BY 4.0" --license-url https://creativecommons.org/licenses/by/4.0/ --archival
+```
+
+Verify the original, subject and image-specific terms on the source page. The CLI checks public URLs and redirects and classifies supplied metadata. It does not fetch license text or verify identity. Only `--referer` sends a Referer header. The source page defaults to the image URL.
+
+| Evidence | Result in `image_sources.json` |
+|---|---|
+| Omitted `--license` | `provider` and `license_tier` stay `manual`, `license_name` stays `unverified — direct URL` and `attribution_required` is false. Neither a credit nor a terms URL grants a tier. Strict mode refuses this path |
+| Explicit CC0, Public Domain or another accepted credit-free license | `provider: direct-url`, `license_tier: no-attribution`, `attribution_required: false`. The record includes the normalized license name, license URL, author, source page and credit text |
+| CC BY or CC BY-SA | `provider: direct-url`, `license_tier: attribution-required`, `attribution_required: true`. Provide `--author` and `--source-page` for a generated credit, or supply a named `--attribution` such as `"Photo by Atlas, CC BY 4.0"`. The leading byline supplies the author when omitted. Set `--author` explicitly for complex credits. The tool adds a missing author or license to the credit. Every slide using the image needs both in the same visible text block |
+| Blank, unknown, prohibited or conflicting license evidence, missing required credit or strict-mode conflict | Exit nonzero before downloading or writing either manifest. No automatic fallback to `manual` |
+
+With `--batch`, supply one exact, case-sensitive `--filename`. Missing rows, duplicate names (including case variants) and shared query/provenance paths fail before download. Output defaults to the query file's directory. The source record retains the row's identity terms and query context. After validating the file and committing provenance, the tool atomically marks that row `Sourced`, records its tier and clears stale review results and errors. Other rows and provider pins stay intact. A query write failure returns nonzero and reports the saved image. Omit `--batch` for standalone use.
+
+Direct downloads check EXIF-oriented dimensions against `1200×800` or `320×240` with `--archival`. Explicit CLI or row minima replace each axis independently, with the larger of two explicit values prevailing. Provenance records `archival: true` when requested and saves archival or custom minima. Batch reruns recheck these records and legacy direct URLs with explicit row minima without applying the 480,000-pixel provider floor. Unreadable or undersized files still fail. Provider originals always retain the floor.
+
+### Reviewed selections
+
+```bash
+python3 scripts/image_search.py --promote-batch selections.json -o images --batch images/image_queries.json
+```
+
+Supply a JSON array or an `items` object. Use bare filenames from the reviewed
+pool for each target. Omit `--batch` for standalone pools.
+
+```json
+{"items":[{"candidate":"candidate_03.jpg","filename":"river.jpg","purpose":"hero","slide":"04","strict_no_attribution":true}]}
+```
+
+Each row requires `candidate`, `filename` and `purpose`. Optional fields are
+`slide` and the boolean `strict_no_attribution`, which can tighten the pool or CLI requirement.
+Promotions run in order through the single-selection checks. Each successful
+image has its own atomic provenance update. A later failure preserves earlier
+records. Check stdout `items` for each target's `status` and any `error`,
+including failures to reconcile an already promoted image. Any failure exits 1.
 
 ### Batch runner and ranking
 
@@ -603,7 +700,7 @@ Each successful download appends or replaces one entry keyed on `filename`; the 
 }
 ```
 
-`matched_query` is the query or variant that found the asset; `selection_method` is `visual-thumbnail` after a reviewed promotion or `metadata-ranked` for the strict path; `width` / `height` are measured from the saved file (use them for layout) while `metadata_dimensions` appears only when the upstream claim differs; `license_tier` drives Executor's attribution; `attribution_text` is the canonical credit source, compressed only through §7's grammar; `stage` is `all` or `no-attribution-only`.
+`selection_method` is `visual-thumbnail` for a reviewed promotion, `metadata-ranked` for provider best-only mode or `direct-url` for a selected URL. For providers, `matched_query` identifies the successful variant. Use measured `width` and `height` for layout. Only differing upstream dimensions appear in `metadata_dimensions`. The `license_tier` and `attribution_text` drive the credit under [`image-searcher.md`](../../references/image-searcher.md) §7. The `stage` is `all` or `no-attribution-only`.
 
 ---
 

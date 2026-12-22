@@ -73,6 +73,7 @@ from typing import Any, Mapping, Sequence
 from xml.etree import ElementTree as ET
 
 from console_encoding import configure_utf8_stdio
+from pptx_sounds import validate_sound_payload
 from pptx_transitions import (
     LEGACY_TRANSITION_KEYS,
     MAX_OOXML_MILLISECONDS,
@@ -393,6 +394,33 @@ _NODE_TYPE_TRIGGERS = {
 }
 
 
+def _behavior_span_ms(effect: str | None, requested_ms: int) -> int | None:
+    """Keep authored non-scalable spans, including indefinite behaviors."""
+    spec = NATIVE_ANIMATIONS.get(effect)
+    if spec and not spec['durationScalable']:
+        return spec['defaultDurationMs']
+    return requested_ms
+
+
+def animation_playback_duration_ms(
+    duration_ms: int,
+    *,
+    effect: str | None = None,
+    repeat_count: float | None = None,
+    repeat_duration_ms: int | None = None,
+    auto_reverse: bool | None = None,
+) -> int:
+    """Resolve scheduled playback, or use the measured duration on read-back."""
+    if repeat_duration_ms is not None:
+        return repeat_duration_ms
+    span = _behavior_span_ms(effect, duration_ms)
+    # Indefinite emphasis has no finite behavior span to use for scheduling.
+    one_play = (duration_ms if span is None else span) * (2 if auto_reverse else 1)
+    if repeat_count is None:
+        return one_play
+    return max(1, round(one_play * (round(repeat_count * 1000) / 1000)))
+
+
 @dataclass(frozen=True)
 class AnimationTarget:
     """Resolved object-animation request for one PowerPoint shape."""
@@ -420,12 +448,13 @@ class AnimationTarget:
     @property
     def playback_duration_ms(self) -> int:
         """Return the wall-clock duration used by after-previous scheduling."""
-        one_play = self.duration_ms * (2 if self.auto_reverse else 1)
-        if self.repeat_duration_ms is not None:
-            return self.repeat_duration_ms
-        if self.repeat_count is not None:
-            return max(1, round(one_play * self.repeat_count))
-        return one_play
+        return animation_playback_duration_ms(
+            self.duration_ms,
+            effect=self.effect,
+            repeat_count=self.repeat_count,
+            repeat_duration_ms=self.repeat_duration_ms,
+            auto_reverse=self.auto_reverse,
+        )
 
 
 @dataclass(frozen=True)
@@ -1570,6 +1599,12 @@ def _apply_timing_options(row: ET.Element, target: AnimationTarget) -> None:
         )
 
 
+def after_effect_requires_click(after_effect: object) -> bool:
+    """Return whether the resolved after-effect starts on the next click."""
+    value = after_effect.get('type') if isinstance(after_effect, Mapping) else after_effect
+    return value in ('dim', 'hide-on-next-click')
+
+
 def _append_after_effect(
     row: ET.Element,
     target: AnimationTarget,
@@ -1624,11 +1659,7 @@ def _append_after_effect(
         'dur': '1',
         'fill': 'hold',
         'display': '0',
-        'masterRel': (
-            'sameClick'
-            if target.after_effect == 'hide'
-            else 'nextClick'
-        ),
+        'masterRel': 'nextClick' if after_effect_requires_click(target.after_effect) else 'sameClick',
         'afterEffect': '1',
     }
     ctn = ET.SubElement(behavior, _qn(PML_NS, 'cTn'), ctn_attributes)
@@ -2089,41 +2120,52 @@ def _direct_conditions(ctn: ET.Element) -> list[ET.Element]:
 def _shape_index(
     slide_root: ET.Element,
 ) -> tuple[dict[int, tuple[str, bool]], list[str]]:
-    parent_map = {
-        child: parent
-        for parent in slide_root.iter()
-        for child in list(parent)
-    }
+    """Index slide-local shapes, allowing IDs shared by alternative renderings."""
     index: dict[int, tuple[str, bool]] = {}
     errors: list[str] = []
-    shape_tags = {'sp', 'grpSp', 'pic', 'graphicFrame', 'cxnSp', 'contentPart'}
-    for non_visual in slide_root.iter(_qn(PML_NS, 'cNvPr')):
-        shape_id = _int_attribute(
-            non_visual,
-            'id',
-            'p:cNvPr@id',
-            errors,
-            minimum=1,
-            maximum=MAX_OOXML_UNSIGNED_INT,
-        )
-        if shape_id is None:
-            continue
-        owner = parent_map.get(non_visual)
-        while owner is not None and _local_name(owner.tag) not in shape_tags:
-            owner = parent_map.get(owner)
-        kind = _local_name(owner.tag) if owner is not None else 'unknown'
-        has_text = bool(
-            owner is not None
-            and kind == 'sp'
-            and any(
+    shape_tags = {
+        _qn(PML_NS, kind) for kind in ('sp', 'grpSp', 'pic', 'graphicFrame', 'cxnSp', 'contentPart')
+    }
+    alternate = _qn(_MC_NS, 'AlternateContent')
+    non_visual = _qn(PML_NS, 'cNvPr')
+
+    def visit(node: ET.Element, owner: ET.Element, seen: set[int]) -> None:
+        if node.tag == alternate:
+            # Choice and Fallback cannot coexist. Check each branch separately,
+            # then reserve the union of its IDs against the surrounding tree.
+            alternatives: set[int] = set()
+            for branch in node:
+                branch_ids: set[int] = set()
+                visit(branch, owner, branch_ids)
+                alternatives.update(branch_ids)
+            for duplicate in sorted(seen & alternatives):
+                errors.append(f'duplicate p:cNvPr@id {duplicate}')
+            seen.update(alternatives)
+            return
+        if node.tag in shape_tags:
+            owner = node
+        if node.tag == non_visual:
+            shape_id = _int_attribute(
+                node, 'id', 'p:cNvPr@id', errors, minimum=1, maximum=MAX_OOXML_UNSIGNED_INT,
+            )
+            if shape_id is None:
+                return
+            if shape_id in seen:
+                errors.append(f'duplicate p:cNvPr@id {shape_id}')
+            seen.add(shape_id)
+            kind = _local_name(owner.tag)
+            has_text = kind == 'sp' and any(
                 _local_name(element.tag) == 't' and (element.text or '').strip()
                 for element in owner.iter()
             )
-        )
-        if shape_id in index:
-            errors.append(f'duplicate p:cNvPr@id {shape_id}')
-        else:
-            index[shape_id] = (kind, has_text)
+            index.setdefault(shape_id, (kind, has_text))
+            return
+        for child in node:
+            visit(child, owner, seen)
+
+    tree = slide_root.find(f"{_qn(PML_NS, 'cSld')}/{_qn(PML_NS, 'spTree')}")
+    if tree is not None:
+        visit(tree, tree, set())
     return index, errors
 
 
@@ -2477,13 +2519,12 @@ def _timing_summary(
 
     playback_duration_ms = None
     if duration_ms is not None:
-        one_play = duration_ms * (2 if auto_reverse else 1)
-        if repeat_duration_ms is not None:
-            playback_duration_ms = repeat_duration_ms
-        elif repeat_count is not None:
-            playback_duration_ms = max(1, round(one_play * repeat_count))
-        else:
-            playback_duration_ms = one_play
+        playback_duration_ms = animation_playback_duration_ms(
+            duration_ms,
+            repeat_count=repeat_count,
+            repeat_duration_ms=repeat_duration_ms,
+            auto_reverse=auto_reverse,
+        )
     return (
         repeat_count,
         repeat_duration_ms,
@@ -2909,7 +2950,7 @@ def validate_slide_animation_structure(
     *,
     require_supported_effects: bool = False,
 ) -> list[str]:
-    """Return root timing, target, and generated-object structure errors."""
+    """Return shape ID errors on all slides and timing errors on animated slides."""
     errors: list[str] = []
     if slide_root.tag != _qn(PML_NS, 'sld'):
         return ['animation validation requires a PresentationML p:sld root']
@@ -2930,6 +2971,8 @@ def validate_slide_animation_structure(
         errors.append(
             f'slide has {len(direct_timings)} root p:timing elements; expected at most 1'
         )
+    shape_index, shape_errors = _shape_index(slide_root)
+    errors.extend(shape_errors)
     if not direct_timings:
         return errors
 
@@ -3006,8 +3049,6 @@ def validate_slide_animation_structure(
             f'p:timing must contain exactly one tmRoot time node; found {len(roots)}'
         )
 
-    shape_index, shape_errors = _shape_index(slide_root)
-    errors.extend(shape_errors)
     for target in timing.iter(_qn(PML_NS, 'spTgt')):
         shape_id = _int_attribute(
             target,
@@ -3117,11 +3158,20 @@ def validate_slide_animation_structure(
     return errors
 
 
-def read_slide_click_dependencies(slide_xml: str | bytes) -> tuple[int, ...]:
+def read_slide_click_dependencies(
+    slide_xml: str | bytes, *, include_after_effects: bool = True,
+) -> tuple[int, ...]:
     """Read native click/interactive targets without requiring supported effects."""
     root = ET.fromstring(slide_xml)
     targets: set[int] = set()
     for timing in root.iter(_qn(PML_NS, 'timing')):
+        for behavior in timing.iter(_qn(PML_NS, 'cBhvr')) if include_after_effects else ():
+            node = behavior.find(_qn(PML_NS, 'cTn'))
+            if node is not None and node.get('masterRel') == 'nextClick':
+                targets.update(
+                    int(value) for target in behavior.iter(_qn(PML_NS, 'spTgt'))
+                    if (value := target.get('spid', '')).isdigit()
+                )
         for node in timing.iter(_qn(PML_NS, 'cTn')):
             conditions = node.findall(f"{_qn(PML_NS, 'stCondLst')}/{_qn(PML_NS, 'cond')}")
             interactive = node.get('nodeType') in {'clickEffect', 'interactiveSeq'} or any(
@@ -3296,6 +3346,7 @@ def validate_generated_animation_xml(
             expected_filter,
             option_errors,
         )
+        expected_duration = _behavior_span_ms(target.effect, target.duration_ms)
         (
             expected_repeat_count,
             expected_repeat_duration_ms,
@@ -3308,11 +3359,7 @@ def validate_generated_animation_xml(
             expected_playback_duration_ms,
         ) = _timing_summary(
             expected_row,
-            (
-                target.duration_ms
-                if spec['durationScalable']
-                else spec['defaultDurationMs']
-            ),
+            expected_duration,
             option_errors,
         )
         if option_errors:
@@ -3387,11 +3434,6 @@ def validate_generated_animation_xml(
                 f'animation row {index} effect_options are '
                 f'{dict(actual.effect_options)!r}; expected {expected_options!r}'
             )
-        expected_duration = (
-            target.duration_ms
-            if spec['durationScalable']
-            else spec['defaultDurationMs']
-        )
         if actual.duration_ms != expected_duration:
             errors.append(
                 f'animation row {index} duration is {actual.duration_ms}ms; '
@@ -3463,6 +3505,7 @@ def validate_pptx_animation_package(
     *,
     require_supported_effects: bool = False,
     skip_slide_numbers: set[int] | None = None,
+    check_sound_payloads: bool = True,
 ) -> None:
     """Validate generated timing, excluding byte-preserved source slides."""
     path = Path(pptx_path)
@@ -3550,6 +3593,11 @@ def validate_pptx_animation_package(
                             f'{name}: animation sound target is missing: '
                             f'{target_part}'
                         )
+                    elif check_sound_payloads:
+                        try:
+                            validate_sound_payload(package.read(target_part), Path(target_part).suffix)
+                        except ValueError as exc:
+                            errors.append(f'{name}: invalid animation sound {target_part}: {exc}')
     except (OSError, zipfile.BadZipFile) as exc:
         raise ValueError(f'unable to read PPTX package {path}: {exc}') from exc
     if errors:

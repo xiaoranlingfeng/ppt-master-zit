@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import random
 import sys
 import unittest
 from pathlib import Path
 from xml.etree import ElementTree as ET
+from zipfile import ZipFile
 
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
@@ -36,13 +38,18 @@ EMU_PER_PX = 9525
 
 
 def _payload(**extra: object) -> dict:
-    return {
+    payload: dict = {
         "type": "column",
         "x": 100, "y": 80, "width": 400, "height": 240,
         "categories": ["A", "B"],
         "series": [{"name": "S", "values": [1, 2]}],
         **extra,
     }
+    if "levels" in extra:
+        payload.pop("categories", None)
+    if "values" in extra:
+        payload.pop("series", None)
+    return payload
 
 
 def _marker(payload: dict, kind: str = "chart", **attrs: str) -> ET.Element:
@@ -82,6 +89,109 @@ def _box(shape: ET.Element, path: str) -> tuple[int, int, int, int]:
 
 
 class NativeChartGroupingTests(unittest.TestCase):
+    def test_chartex_series_names_reference_the_matching_workbook_headers(self) -> None:
+        for kind, columns in (
+            ("treemap", "C"), ("sunburst", "C"), ("histogram", "A"),
+            ("pareto", "B"), ("waterfall", "B"), ("funnel", "B"), ("boxWhisker", "BD"),
+        ):
+            with self.subTest(kind=kind):
+                series = [{"name": f"Revenue & <{col}>", "values": [10, 20]} for col in columns]
+                payload = _payload(type=kind, name="Internal", title="Visible", series=series)
+                if kind in {"histogram", "boxWhisker", "treemap", "sunburst"}:
+                    payload.pop("categories")
+                if kind in {"treemap", "sunburst"}:
+                    payload["levels"] = [["Parent", "Parent"], ["A", "B"]]
+                _, _, ctx = self._convert(_marker(payload))
+                chart = ET.fromstring(ctx.package_files["ppt/charts/chartEx101.xml"])
+                labels = chart.findall(".//cx:series/cx:tx/cx:txData", NS)
+                self.assertEqual(len(labels), len(series))
+                workbook = ctx.package_files["ppt/embeddings/Microsoft_Excel_Sheet101.xlsx"]
+                with ZipFile(io.BytesIO(workbook)) as book:
+                    sheet = ET.fromstring(book.read("xl/worksheets/sheet1.xml"))
+                    for col, item, label in zip(columns, series, labels):
+                        self.assertEqual(label.findtext("cx:f", namespaces=NS), f"Sheet1!${col}$1")
+                        self.assertEqual(label.findtext("cx:v", namespaces=NS), item["name"])
+                        cell = sheet.find(f".//{{*}}c[@r='{col}1']")
+                        if cell.get("t") == "s":
+                            strings = ET.fromstring(book.read("xl/sharedStrings.xml"))
+                            cell = strings[int(cell.findtext("{*}v"))]
+                        self.assertEqual(cell.findtext(".//{*}t"), item["name"])
+
+    def test_chartex_resolves_area_and_outside_labels(self) -> None:
+        for fill in (None, "none", "#15262C"):
+            with self.subTest(fill=fill):
+                style = {} if fill is None else {"chart_area_fill": fill, "text_color": "#FEDCBA"}
+                _, _, ctx = self._convert(_marker(_payload(type="waterfall", values=[1, 2], style=style)))
+                chart = ET.fromstring(ctx.package_files["ppt/charts/chartEx101.xml"])
+                style_xml = ET.fromstring(ctx.package_files["ppt/charts/style101.xml"])
+                self.assertEqual(chart.find(".//cx:dataLabels", NS).get("pos"), "outEnd")
+                for area in (chart.find("cx:spPr", NS), style_xml.find("{*}chartArea/{*}spPr")):
+                    self.assertIsNotNone(area.find("a:ln/a:noFill", NS))
+                    if fill == "#15262C":
+                        self.assertEqual(area.find("a:solidFill/a:srgbClr", NS).get("val"), "15262C")
+                    else:
+                        self.assertIsNotNone(area.find("a:noFill", NS))
+                color = style_xml.find("{*}dataLabel/{*}fontRef/{*}srgbClr")
+                self.assertEqual(color.get("val"), "FEDCBA" if fill else "404040")
+
+    def test_chartex_has_one_title_and_distinct_annotations(self) -> None:
+        _, root, ctx = self._convert(_marker(_payload(
+            type="funnel", values=[25, 10], title="Title", subtitle="Sub", caption="Caption",
+        )))
+        chart = ET.fromstring(ctx.package_files["ppt/charts/chartEx101.xml"])
+        self.assertIsNone(chart.find(".//cx:title", NS))
+        self.assertEqual([n.text for n in root.findall(".//a:t", NS)], ["Title", "Sub", "Caption"])
+
+    def test_chartex_native_value_labels_match_projection(self) -> None:
+        from svg_to_pptx.native_objects import native_object_projection_warnings
+
+        for kind in ("waterfall", "funnel", "sunburst", "treemap", "pareto", "histogram"):
+            with self.subTest(kind=kind):
+                payload = _payload(type=kind, values=[25, 10])
+                if kind in {"sunburst", "treemap", "histogram"}:
+                    categories = payload.pop("categories")
+                    if kind != "histogram":
+                        payload["levels"] = [categories]
+                elem = _marker(payload)
+                elem.attrib.pop("data-pptx-native-authority")
+                elem[-1].text = "25"
+                stamp_native_fallback_baseline(elem)
+                _, root, ctx = self._convert(elem)
+                chart = ET.fromstring(ctx.package_files["ppt/charts/chartEx101.xml"])
+                labels = chart.find('.//cx:dataLabels/cx:visibility[@value="1"]', NS)
+                self.assertEqual(labels is not None, kind not in {"pareto", "histogram"})
+                warnings = native_object_projection_warnings(elem)
+                self.assertEqual("visible text not projected" in " ".join(warnings), labels is None)
+                self.assertEqual(root.findall(".//a:t", NS), [])
+
+    def test_repeated_notes_follow_fallback_order_and_cannot_leave_viewport(self) -> None:
+        from svg_to_pptx.native_objects import native_object_projection_warnings
+
+        elem = _marker(_payload(type="pie", y=400, height=320, notes=["18", "18"]))
+        elem.attrib.pop("data-pptx-native-authority")
+        elem[-1].text = "18"
+        elem[-1].set("y", "540")
+        ET.SubElement(elem, f"{{{SVG_NS}}}text", {"x": "400", "y": "540"}).text = "18"
+        stamp_native_fallback_baseline(elem)
+        _, root, _ = self._convert(elem)
+        boxes = [_box(node, "p:spPr/a:xfrm") for node in root.findall(".//p:sp", NS)]
+        self.assertEqual([b[0] for b in boxes], [100 * EMU_PER_PX, 400 * EMU_PER_PX])
+        self.assertTrue(all(b[1] < 540 * EMU_PER_PX < b[3] for b in boxes))
+        elem[-1].set("y", "900")
+        stamp_native_fallback_baseline(elem)
+        svg = ET.Element("svg", {"viewBox": "0 0 1280 720"})
+        svg.append(elem)
+        with self.assertRaisesRegex(RuntimeError, "outside the slide"):
+            native_object_projection_warnings(elem, document_root=svg)
+        with self.assertRaisesRegex(RuntimeError, "outside the slide"):
+            self._convert(elem)
+        imported = _marker(
+            _payload(type="pie", y=400, height=320, notes=["18"]),
+            **{"data-pptx-import-source": "pptx"},
+        )
+        _, root, _ = self._convert(imported)
+        self.assertEqual(root.find(".//a:t", NS).text, "18")
+
     def _convert(self, elem: ET.Element, **options: object) -> tuple:
         ctx = ConvertContext(native_objects_enabled=True, trace_events=[], **options)
         result = convert_element(elem, ctx)
@@ -117,6 +227,23 @@ class NativeChartGroupingTests(unittest.TestCase):
         self.assertEqual(ctx.trace_events[-1]["fidelity"], "native-normalized")
         self.assertEqual(ctx.trace_events[-1]["shape_id"], _shape_id(group))
         return group
+
+    def test_companion_math_labels_inherit_language_but_greek_words_keep_theirs(self) -> None:
+        labels = ["Σ 76M", "Σ 115M", "Δ +3.2%", "μ = 12.5", "±2%", "Ω", "∑ 16 kg"]
+        words = ["Ελληνικά", "Αθήνα"]
+        for language in ("zh-CN", "en-US"):
+            with self.subTest(language=language):
+                _, root, _ = self._convert(
+                    _marker(_payload(notes=labels + words + ["Revenue Δ 2026"])), primary_language=language,
+                )
+                actual = {
+                    run.findtext("a:t", namespaces=NS): run.find("a:rPr", NS).get("lang")
+                    for run in root.findall(".//p:sp/p:txBody//a:r", NS)
+                }
+                self.assertEqual(actual, {
+                    **dict.fromkeys(labels, language), **dict.fromkeys(words, "el-GR"),
+                    "Revenue Δ 2026": "en-US",
+                })
 
     def test_classic_companions_keep_text_style_and_union_bounds(self) -> None:
         payload = _payload(

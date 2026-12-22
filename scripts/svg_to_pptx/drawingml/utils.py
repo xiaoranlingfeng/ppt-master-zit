@@ -14,7 +14,7 @@ import re
 import unicodedata
 from collections import Counter
 from collections.abc import Iterator
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from functools import lru_cache
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -28,6 +28,7 @@ from pptx_gradients import (
 
 from pptx_shapes import (
     OOXML_COORDINATE_MAX,
+    get_preset_registry,
     resolve_preset_preview_hash,
     svg_preset_preview_fingerprint,
     validate_ooxml_xfrm,
@@ -52,16 +53,23 @@ ANGLE_UNIT = 60000  # DrawingML angle: 60000ths of a degree
 # SVG attributes inheritable from parent <g>
 INHERITABLE_ATTRS = [
     'fill', 'stroke', 'stroke-width', 'stroke-dasharray', 'stroke-linecap',
-    'stroke-linejoin', 'fill-opacity', 'stroke-opacity',
+    'stroke-linejoin', 'stroke-miterlimit', 'fill-opacity', 'stroke-opacity',
     'font-family', 'font-size', 'font-weight', 'font-style',
     'text-anchor', 'letter-spacing', 'text-decoration',
 ]
 
+# Windows legacy family names selectable independently of the bold toggle.
+_WINDOWS_EA_FACES = {
+    'Microsoft YaHei', 'Microsoft YaHei Light', 'DengXian', 'DengXian Light',
+    'Yu Gothic', 'Yu Gothic Light', 'Yu Gothic Medium',
+    'Malgun Gothic', 'Malgun Gothic Semilight',
+}
+
 # Known East Asian fonts
-EA_FONTS = {
+EA_FONTS = _WINDOWS_EA_FACES | {
     'PingFang SC', 'PingFang TC', 'PingFang HK',
-    'Microsoft YaHei', 'Microsoft JhengHei',
-    'SimSun', 'SimHei', 'FangSong', 'KaiTi', 'STKaiti',
+    'Microsoft JhengHei',
+    'SimSun', 'NSimSun', 'SimHei', 'FangSong', 'KaiTi', 'STKaiti',
     'STHeiti', 'STSong', 'STFangsong', 'STXihei', 'STZhongsong',
     'Hiragino Sans', 'Hiragino Sans GB', 'Hiragino Mincho ProN',
     'Hiragino Kaku Gothic ProN', 'Hiragino Kaku Gothic Pro',
@@ -69,14 +77,16 @@ EA_FONTS = {
     'Noto Sans SC', 'Noto Sans TC', 'Noto Serif SC', 'Noto Serif TC',
     'Noto Sans CJK SC', 'Noto Serif CJK SC',
     'Noto Sans JP', 'Noto Serif JP', 'Noto Sans CJK JP',
-    'Source Han Sans SC', 'Source Han Sans TC',
-    'Source Han Serif SC', 'Source Han Serif TC',
+    'Source Han Sans SC', 'Source Han Sans CN', 'Source Han Sans TC',
+    'Source Han Sans TW', 'Source Han Sans HK',
+    'Source Han Serif SC', 'Source Han Serif CN', 'Source Han Serif TC',
+    'Source Han Serif TW', 'Source Han Serif HK',
     'Source Han Sans JP', 'Source Han Serif JP',
     'WenQuanYi Micro Hei', 'WenQuanYi Zen Hei',
     'YouYuan', 'LiSu', 'HuaWenKaiTi',
     'Heiti TC', 'Kaiti TC', 'Songti SC', 'Songti TC',
     # Windows 10/11 + Office default / common Simplified Chinese
-    'DengXian', 'DengXian Light', 'DengXian Bold', 'Microsoft YaHei UI',
+    'DengXian Bold', 'Microsoft YaHei UI',
     # Office display Chinese (华文 / 方正) — usually title-only, not on every client
     'STXingkai', 'STLiti', 'STXinwei', 'STHupo', 'STCaiyun',
     'FZShuTi', 'FZYaoti',
@@ -85,18 +95,17 @@ EA_FONTS = {
     'MingLiU-ExtB', 'PMingLiU-ExtB',
     'Microsoft JhengHei UI',
     # Japanese fonts (Windows-available)
-    'Yu Gothic', 'Yu Gothic UI', 'Yu Mincho',
+    'Yu Gothic UI', 'Yu Mincho',
     'Meiryo', 'Meiryo UI', 'メイリオ',
     'MS Gothic', 'MS Mincho', 'MS PGothic', 'MS PMincho', 'MS UI Gothic',
     # Korean
-    'Malgun Gothic', 'Gulim', 'Dotum', 'Batang',
+    'Gulim', 'Dotum', 'Batang',
     'Noto Sans KR', 'Noto Serif KR',
 }
 SYSTEM_FONTS = {'system-ui', '-apple-system', 'BlinkMacSystemFont'}
 
 # macOS/Linux-only fonts -> Windows equivalents
 FONT_FALLBACK_WIN = {
-    '微软雅黑': 'Microsoft YaHei',
     'PingFang SC': 'Microsoft YaHei',
     'PingFang TC': 'Microsoft JhengHei',
     'PingFang HK': 'Microsoft JhengHei',
@@ -124,9 +133,15 @@ FONT_FALLBACK_WIN = {
     # 'メイリオ': → keep as 'メイリオ' (Meiryo alias)
     'メイリオ': 'Meiryo',
     'Source Han Sans SC': 'Microsoft YaHei',
+    'Source Han Sans CN': 'Microsoft YaHei',
     'Source Han Sans TC': 'Microsoft JhengHei',
+    'Source Han Sans TW': 'Microsoft JhengHei',
+    'Source Han Sans HK': 'Microsoft JhengHei',
     'Source Han Serif SC': 'SimSun',
+    'Source Han Serif CN': 'SimSun',
     'Source Han Serif TC': 'PMingLiU',
+    'Source Han Serif TW': 'PMingLiU',
+    'Source Han Serif HK': 'PMingLiU',
     'Source Han Sans JP': 'Noto Sans JP',
     'Source Han Serif JP': 'Noto Serif JP',
     'WenQuanYi Micro Hei': 'Microsoft YaHei',
@@ -156,11 +171,6 @@ GENERIC_FONT_MAP = {
     'serif': 'Times New Roman',
 }
 
-_FONT_CANONICAL_NAMES = {
-    name.casefold(): name
-    for name in EA_FONTS | SYSTEM_FONTS | FONT_FALLBACK_WIN.keys() | GENERIC_FONT_MAP.keys()
-}
-
 # When the latin font is serif and no EA font is specified,
 # prefer SimSun (serif CJK) over Microsoft YaHei (sans-serif CJK).
 _SERIF_LATIN = {
@@ -168,20 +178,48 @@ _SERIF_LATIN = {
     'Book Antiqua', 'Cambria', 'SimSun', 'Liberation Serif', 'DejaVu Serif',
 }
 
+# Resolve localized names and case before classifying scripts and applying Windows fallbacks.
+_FONT_CANONICAL_NAMES = {
+    name.casefold(): name
+    for name in EA_FONTS | SYSTEM_FONTS | _SERIF_LATIN | FONT_FALLBACK_WIN.keys() | GENERIC_FONT_MAP.keys()
+}
+_FONT_CANONICAL_NAMES.update({
+    '微软雅黑': 'Microsoft YaHei', '微軟雅黑': 'Microsoft YaHei',
+    '微软雅黑 light': 'Microsoft YaHei Light', '微軟雅黑 light': 'Microsoft YaHei Light',
+    '等线': 'DengXian', '等線': 'DengXian',
+    '等线 light': 'DengXian Light', '等線 light': 'DengXian Light',
+    '宋体': 'SimSun', '宋體': 'SimSun',
+    '新宋体': 'NSimSun', '新宋體': 'NSimSun',
+    '黑体': 'SimHei', '黑體': 'SimHei',
+    '楷体': 'KaiTi', '楷體': 'KaiTi',
+    '仿宋': 'FangSong',
+    '华文细黑': 'STXihei', '華文細黑': 'STXihei',
+    '华文中宋': 'STZhongsong', '華文中宋': 'STZhongsong',
+    '华文楷体': 'STKaiti', '華文楷體': 'STKaiti',
+    '华文仿宋': 'STFangsong', '華文仿宋': 'STFangsong',
+    '华文行楷': 'STXingkai', '華文行楷': 'STXingkai',
+    '华文新魏': 'STXinwei', '華文新魏': 'STXinwei',
+    '微软正黑体': 'Microsoft JhengHei', '微軟正黑體': 'Microsoft JhengHei',
+    '细明体': 'MingLiU', '細明體': 'MingLiU',
+    '新细明体': 'PMingLiU', '新細明體': 'PMingLiU',
+    '细明体 hkscs': 'MingLiU_HKSCS', '細明體 hkscs': 'MingLiU_HKSCS',
+    '标楷体': 'DFKai-SB', '標楷體': 'DFKai-SB',
+})
+
 # Common Office/OS faces accepted without a custom-font warning on their
 # corresponding target locale. Actual playback availability remains
 # target-specific; keep these examples aligned with strategist.md §g.
 PPT_SAFE_FONTS = frozenset({
-    'microsoft yahei', 'simhei', 'simsun', 'kaiti', 'fangsong',
-    'dengxian',
+    *(name.lower() for name in _WINDOWS_EA_FACES),
+    'simhei', 'simsun', 'kaiti', 'fangsong',
     'microsoft jhenghei', 'microsoft jhenghei ui', 'pmingliu', 'mingliu',
     'mingliu_hkscs', 'dfkai-sb',
     'pingfang sc', 'heiti sc', 'songti sc', 'stsong',
     'pingfang tc', 'pingfang hk', 'heiti tc', 'songti tc', 'kaiti tc',
-    'yu gothic', 'yu gothic ui', 'yu mincho',
+    'yu gothic ui', 'yu mincho',
     'meiryo', 'meiryo ui',
     'ms gothic', 'ms mincho', 'ms pgothic', 'ms pmincho', 'ms ui gothic',
-    'malgun gothic', 'gulim', 'dotum', 'batang',
+    'gulim', 'dotum', 'batang',
     'nirmala ui', 'mangal', 'kokila', 'aparajita', 'utsaah',
     'leelawadee ui', 'leelawadee', 'cordia new', 'angsana new', 'browallia new',
     'david', 'miriam', 'frank ruehl', 'gisha', 'levenim mt', 'narkisim', 'aharoni',
@@ -193,14 +231,26 @@ PPT_SAFE_FONTS = frozenset({
     'impact',
 })
 
-# Parsed SVG stroke-dasharray values -> DrawingML prstDash
-DASH_PRESETS = {
-    (4.0, 4.0): 'dash',
-    (6.0, 3.0): 'dash',
-    (2.0, 2.0): 'sysDot',
-    (8.0, 4.0): 'lgDash',
-    (8.0, 4.0, 2.0, 4.0): 'lgDashDot',
+# Each DrawingML preset has one reversible SVG spelling. Keep the authored
+# 6,3 alias separate so it cannot change the canonical import of dash.
+PRST_DASH_TO_ARRAY = {
+    'solid': 'none',
+    'dot': '1 3',
+    'dash': '4 4',
+    'lgDash': '8 4',
+    'dashDot': '4 4 1 4',
+    'lgDashDot': '8 4 2 4',
+    'lgDashDotDot': '8 4 2 4 2 4',
+    'sysDot': '2 2',
+    'sysDash': '3 3',
+    'sysDashDot': '3 3 1 3',
+    'sysDashDotDot': '3 3 1 3 1 3',
 }
+DASH_PRESETS = {
+    tuple(map(float, pattern.split())): name
+    for name, pattern in PRST_DASH_TO_ARRAY.items() if name != 'solid'
+}
+DASH_PRESETS[(6.0, 3.0)] = 'dash'
 PROJECT_STROKE_ENUM_VALUES = {
     'stroke-linecap': frozenset({'butt', 'round', 'square'}),
     'stroke-linejoin': frozenset({'bevel', 'miter', 'round'}),
@@ -299,7 +349,7 @@ _PROJECT_MARKER_ARROW_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 _PROJECT_MARKER_COMMAND_POINT_RE = re.compile(
-    rf'[ML]\s*({_PROJECT_MARKER_NUMBER_TOKEN})'
+    rf'([ML])\s*({_PROJECT_MARKER_NUMBER_TOKEN})'
     rf'(?:\s*,\s*|\s+)({_PROJECT_MARKER_NUMBER_TOKEN})',
     re.IGNORECASE,
 )
@@ -463,6 +513,17 @@ def parse_project_geometry_length(raw: str, attribute: str) -> float:
     return number
 
 
+def resolve_project_radii(element: ET.Element) -> tuple[float, float]:
+    """Resolve SVG rx/ry, copying a missing radius and retaining explicit zero."""
+    styles = parse_inline_style(element.get('style'))
+    rx = styles.get('rx', element.get('rx'))
+    ry = styles.get('ry', element.get('ry'))
+    return (
+        parse_project_geometry_length(rx if rx is not None else ry or '0', 'rx'),
+        parse_project_geometry_length(ry if ry is not None else rx or '0', 'ry'),
+    )
+
+
 def is_canonical_project_geometry_length(raw: str) -> bool:
     """Return whether a project geometry value uses the generated-SVG spelling."""
     return bool(_CANONICAL_PROJECT_GEOMETRY_LENGTH_RE.fullmatch(raw.strip()))
@@ -618,6 +679,52 @@ def parse_project_stroke_enum(attribute: str, raw: str) -> str:
         choices = ', '.join(sorted(allowed))
         raise ValueError(f'must be one of: {choices}')
     return value
+
+
+_MITER_LIMIT_MAX = Decimal('21474.83647')  # Signed OOXML maximum in 1/100000 units.
+
+
+def parse_shape_spec_json(raw: str) -> object:
+    """Keep exact miter limits and reject ambiguous or non-JSON shape fields."""
+    def fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        # Other numeric fields (including adjustments) use the usual float
+        # interface. Frame and point arrays are converted by their readers.
+        item = {}
+        for key, value in pairs:
+            if key in item:
+                raise ValueError(f'Duplicate JSON field {key!r}')
+            item[key] = float(value) if isinstance(value, Decimal) and key != 'stroke_miterlimit' else value
+        return item
+
+    def invalid_constant(value: str) -> None:
+        raise ValueError(f'Expected a finite JSON number, got {value}')
+
+    try:
+        return json.loads(raw, parse_float=Decimal, object_pairs_hook=fields, parse_constant=invalid_constant)
+    except InvalidOperation as exc:
+        raise ValueError('Shape input contains an out-of-range decimal') from exc
+
+
+def parse_project_stroke_miterlimit(raw: str) -> Decimal:
+    """Check the exact SVG ratio before rounding it for DrawingML."""
+    token = raw.strip()
+    if not token.isascii() or not _CANONICAL_PROJECT_GEOMETRY_LENGTH_RE.fullmatch(token):
+        raise ValueError('stroke-miterlimit must be a unitless ASCII decimal')
+    value = Decimal(token)
+    if not 1 <= value <= _MITER_LIMIT_MAX:
+        raise ValueError(f'stroke-miterlimit must be between 1 and {_MITER_LIMIT_MAX}')
+    return value
+
+
+def format_project_stroke_miterlimit(value: Decimal) -> str:
+    """Keep all authored precision until the single DrawingML conversion."""
+    text = format(value, 'f')
+    return text.rstrip('0').rstrip('.') if '.' in text else text
+
+
+def quantize_ooxml_miterlimit(value: Decimal) -> int:
+    """Round the exact ratio once to a DrawingML positive percentage."""
+    return int(value.quantize(Decimal('0.00001'), rounding=ROUND_HALF_UP) * 100000)
 
 
 def is_thick_circle_shorthand(
@@ -824,6 +931,11 @@ def parse_transform_operations(
     return operations
 
 
+def rotation_pivot(args: tuple[float, ...]) -> tuple[float, float]:
+    """Resolve the local pivot of a parsed SVG rotate operation."""
+    return (args[1], args[2]) if len(args) == 3 else (0.0, 0.0)
+
+
 def noncanonical_transform_numbers(transform_str: str) -> tuple[str, ...]:
     """Return compatible transform numbers generated SVG should normalize."""
     _, tokens = _parse_transform_operations(transform_str)
@@ -852,11 +964,7 @@ def _transform_operations_matrix(
                 args[1] if len(args) > 1 else None,
             )
         else:
-            local = _rotate_matrix(
-                args[0],
-                args[1] if len(args) > 2 else None,
-                args[2] if len(args) > 2 else None,
-            )
+            local = _rotate_matrix(args[0], *rotation_pivot(args))
         matrix = matrix_multiply(matrix, local)
     return matrix
 
@@ -872,10 +980,66 @@ def parse_transform_matrix(transform_str: str) -> AffineMatrix:
     return _transform_operations_matrix(parse_transform_operations(transform_str))
 
 
+def accumulated_transform_matrix(
+    element: ET.Element,
+    parent_by_id: dict[int, ET.Element],
+) -> AffineMatrix:
+    """Compose SVG transforms, including rotations retained on native groups."""
+    matrix = IDENTITY_MATRIX
+    current: ET.Element | None = element
+    while current is not None:
+        transform = current.get('transform')
+        if transform:
+            matrix = matrix_multiply(parse_transform_matrix(transform), matrix)
+        current = parent_by_id.get(id(current))
+    return matrix
+
+
 def transform_point(matrix: AffineMatrix, x: float, y: float) -> tuple[float, float]:
     """Apply an SVG affine matrix to a point."""
     a, b, c, d, e, f = matrix
     return a * x + c * y + e, b * x + d * y + f
+
+
+_ASPECT_SENSITIVE_PRESET_TOKENS = frozenset({
+    'ss',
+    'ls',
+    'ssd2',
+    'ssd4',
+    'ssd6',
+    'ssd8',
+    'ssd16',
+    'ssd32',
+})
+
+
+def is_nonuniform_scale_matrix(matrix: AffineMatrix) -> bool:
+    """Return whether an SVG affine matrix scales local X and Y unevenly."""
+    a, b, c, d, _e, _f = matrix
+    x_length = math.hypot(a, b)
+    y_length = math.hypot(c, d)
+    if not (math.isfinite(x_length) and math.isfinite(y_length)):
+        return False
+    if x_length <= 1e-12 or y_length <= 1e-12:
+        return False
+    return not math.isclose(x_length, y_length, rel_tol=1e-4, abs_tol=1e-6)
+
+
+def preset_is_aspect_sensitive(preset: str) -> bool:
+    """Return whether a DrawingML preset distorts under non-uniform SVG scale."""
+    if not preset:
+        return False
+    registry = get_preset_registry()
+    if preset not in registry:
+        return False
+    definition = registry.get(preset)
+    if definition.adjustments:
+        return True
+    return any(
+        token in _ASPECT_SENSITIVE_PRESET_TOKENS
+        for guide in definition.guides
+        for token in guide.formula.split()
+    )
 
 
 def validate_dml_shape_matrix(matrix: AffineMatrix) -> None:
@@ -1076,6 +1240,7 @@ _PROJECT_STROKE_STYLE_ATTRIBUTES = (
     'stroke-dashoffset',
     'stroke-linecap',
     'stroke-linejoin',
+    'stroke-miterlimit',
     'vector-effect',
 )
 
@@ -1120,6 +1285,8 @@ def project_stroke_style_errors(root: ET.Element) -> list[str]:
                         'is supported only on a circle that satisfies the '
                         'thick-circle arc contract'
                     )
+            elif attribute == 'stroke-miterlimit':
+                parse_project_stroke_miterlimit(raw)
             else:
                 parse_project_stroke_enum(attribute, raw)
         except ValueError as exc:
@@ -1214,6 +1381,20 @@ def _transform_semantic_error(
             # signed unit scale to child geometry and text positions without
             # scaling font metrics, so this exact no-shear case is lossless.
             return None
+        if (
+            names == ('rotate', 'translate', 'scale', 'translate')
+            and _is_unit_axis_reflection(operations[1:])
+        ):
+            # Imported rotation plus flip acts on the carrier alone when its
+            # verified native txBody replaces the SVG text preview.
+            from .converter import SvgNativeConversionError, preserved_native_text_body
+
+            try:
+                restored = preserved_native_text_body(elem, trust_runtime_snapshot=False)
+            except SvgNativeConversionError:
+                restored = None
+            if restored is not None and supports_full_project_transform(restored[0]):
+                return None
         if supports_full_project_transform(elem):
             if 'matrix' in names and _contains_rounded_rect(elem):
                 return (
@@ -2000,15 +2181,16 @@ def _project_marker_polygon_points(
 
 def _project_marker_path_points(raw: str) -> list[tuple[float, float]]:
     """Return the explicit M/L points from an already-validated marker path."""
-    points = [
-        (float(x), float(y))
-        for x, y in _PROJECT_MARKER_COMMAND_POINT_RE.findall(raw)
-    ]
-    return [
-        point
-        for point in points
-        if all(math.isfinite(coordinate) for coordinate in point)
-    ]
+    points = []
+    for command, raw_x, raw_y in _PROJECT_MARKER_COMMAND_POINT_RE.findall(raw):
+        x, y = float(raw_x), float(raw_y)
+        if command.islower() and points:
+            x += points[-1][0]
+            y += points[-1][1]
+        if not math.isfinite(x) or not math.isfinite(y):
+            return []
+        points.append((x, y))
+    return points
 
 
 def _project_marker_cross(
@@ -2080,10 +2262,12 @@ def classify_project_marker_shape(marker_elem: ET.Element) -> str | None:
         return 'oval'
     if tag == 'path':
         path_data = shape.get('d', '')
-        if _PROJECT_MARKER_TRIANGLE_PATH_RE.fullmatch(path_data):
-            return 'triangle'
-        if _PROJECT_MARKER_ARROW_PATH_RE.fullmatch(path_data):
-            return 'arrow'
+        closed = _PROJECT_MARKER_TRIANGLE_PATH_RE.fullmatch(path_data)
+        if closed or _PROJECT_MARKER_ARROW_PATH_RE.fullmatch(path_data):
+            points = _project_marker_path_points(path_data)
+            if len(points) != 3 or not _project_marker_cross(*points):
+                return None
+            return 'triangle' if closed else 'arrow'
         if _PROJECT_MARKER_DIAMOND_PATH_RE.fullmatch(path_data):
             points = _project_marker_path_points(path_data)
             return _project_marker_quadrilateral_type(points)
@@ -2093,9 +2277,40 @@ def classify_project_marker_shape(marker_elem: ET.Element) -> str | None:
         if points is None:
             return None
         if len(points) == 3:
-            return 'triangle'
+            return 'triangle' if _project_marker_cross(*points) else None
         return _project_marker_quadrilateral_type(points)
     return None
+
+
+def _marker_points_outward(
+    shape: ET.Element,
+    marker_type: str,
+    *,
+    forward: bool,
+) -> bool:
+    """Check the tip relative to its base in the marker's local tangent frame."""
+    points = (
+        _project_marker_path_points(shape.get('d', ''))
+        if _svg_element_tag(shape) == 'path'
+        else _project_marker_polygon_points(shape.get('points', ''))
+    )
+    if not points:
+        return False
+    for index, (x, y) in enumerate(points):
+        # For an open arrow the middle vertex is its only possible tip.
+        if marker_type == 'arrow' and index != 1:
+            continue
+        left = points[index - 1]
+        right = points[(index + 1) % len(points)]
+        if left[0] != right[0] or not min(left[1], right[1]) < y < max(left[1], right[1]):
+            continue
+        if marker_type == 'stealth':
+            # Both the notch and the tip share the base. Only the tip is extreme.
+            notch_x = points[(index + 2) % 4][0]
+            if not min(x, left[0]) < notch_x < max(x, left[0]):
+                continue
+        return (x > left[0]) == forward
+    return False
 
 
 def _project_effective_presentation_value(
@@ -2219,7 +2434,7 @@ def project_marker_errors(root: ET.Element) -> list[str]:
                         )
                     if marker_shape_type is None and shape_tag == 'path':
                         errors.add(
-                            f'{marker_label} path must be a closed 3-vertex '
+                            f'{marker_label} path must be a non-degenerate closed 3-vertex '
                             'triangle, a simple closed 4-vertex '
                             'diamond/stealth, or an open 3-vertex arrow, '
                             'with one explicit M/L command per vertex'
@@ -2230,7 +2445,7 @@ def project_marker_errors(root: ET.Element) -> list[str]:
                     ):
                         errors.add(
                             f'{marker_label} polygon must contain exactly '
-                            '3 finite vertices or 4 finite vertices forming '
+                            '3 non-collinear finite vertices or 4 finite vertices forming '
                             'a simple diamond/stealth quadrilateral'
                         )
                     elif (
@@ -2244,6 +2459,13 @@ def project_marker_errors(root: ET.Element) -> list[str]:
 
             if shape is None:
                 continue
+            if marker_shape_type in {'triangle', 'arrow', 'stealth'}:
+                forward = attribute_name == 'marker-end' or marker.get('orient') == 'auto-start-reverse'
+                if not _marker_points_outward(shape, marker_shape_type, forward=forward):
+                    errors.add(
+                        f'{label} {attribute_name}=url(#{marker_id}) must point outward. '
+                        'Use a right-facing tip and orient="auto-start-reverse"'
+                    )
             stroke_value = _project_effective_presentation_value(
                 elem,
                 'stroke',
@@ -2398,7 +2620,7 @@ def project_paint_reference_errors(root: ET.Element) -> list[str]:
             elif property_name == 'fill' and elem_tag_lower in fill_shape_tags:
                 allowed_tags = ('lineargradient', 'radialgradient', 'pattern')
             elif property_name == 'stroke' and elem_tag_lower in stroke_shape_tags:
-                allowed_tags = ('lineargradient', 'radialgradient')
+                allowed_tags = ('lineargradient', 'radialgradient', 'pattern')
             elif property_name == 'fill' and elem_tag_lower in {'text', 'tspan'}:
                 target_tag = (_svg_element_tag(target) or str(target.tag)).lower()
                 if target_tag == 'pattern' and target.get(PROJECT_TEXT_IMAGE_FILL_ATTR) is not None:
@@ -2416,7 +2638,7 @@ def project_paint_reference_errors(root: ET.Element) -> list[str]:
                 and elem_tag_lower == 'g'
                 and not has_text_descendant
             ):
-                allowed_tags = ('lineargradient', 'radialgradient')
+                allowed_tags = ('lineargradient', 'radialgradient', 'pattern')
             else:
                 allowed_tags = ()
 
@@ -2712,6 +2934,7 @@ def project_gradient_errors(root: ET.Element) -> list[str]:
 
 def parse_project_filter_params(
     filter_elem: ET.Element,
+    matrix: AffineMatrix = IDENTITY_MATRIX,
 ) -> dict[str, float | str | bool]:
     """Extract the shared native shadow/glow parameters from one filter."""
     primitive_units = filter_elem.get('primitiveUnits')
@@ -2826,6 +3049,11 @@ def parse_project_filter_params(
     if std_dev is None:
         raise ValueError('filter requires feDropShadow or feGaussianBlur')
 
+    # The offset is a vector in the target's user space. DrawingML has only
+    # one blur radius, so use the area-preserving scale under anisotropy.
+    a, b, c, d, _, _ = matrix
+    dx, dy = a * dx + c * dy, b * dx + d * dy
+    std_dev *= math.sqrt(abs(a * d - b * c))
     return {
         'std_dev': std_dev,
         'dx': dx,
@@ -2872,7 +3100,7 @@ def project_filter_drawingml_coordinates(
     return coordinates
 
 
-def project_filter_errors(root: ET.Element) -> list[str]:
+def project_filter_errors(root: ET.Element, *, warnings: list[str] | None = None) -> list[str]:
     """Validate filters against the native shadow/glow approximation."""
     definitions, _duplicates = project_definition_index(root)
     filters_by_id = {
@@ -2886,6 +3114,8 @@ def project_filter_errors(root: ET.Element) -> list[str]:
         for parent in root.iter()
         for child in parent
     }
+    parent_by_id = {id(child): parent for child, parent in parents.items()}
+    filter_targets: dict[str, list[ET.Element]] = {}
 
     for elem in root.iter():
         tag = (_svg_element_tag(elem) or str(elem.tag)).lower()
@@ -2909,7 +3139,7 @@ def project_filter_errors(root: ET.Element) -> list[str]:
             errors.add(
                 f'{label} cannot use filter; supported native targets are '
                 'rect, circle, image, path, polygon, text, a validated compact authored-'
-                'preset shape, and an exact registered carrier group'
+                'preset shape or connector, and an exact registered carrier group'
             )
         if tag == 'image' and elem.get('clip-path') is not None:
             errors.add(
@@ -2929,6 +3159,8 @@ def project_filter_errors(root: ET.Element) -> list[str]:
                 f'{label} filter=url(#{filter_id}) has no matching direct '
                 f'<defs><filter id="{filter_id}"> definition'
             )
+        else:
+            filter_targets.setdefault(filter_id, []).append(elem)
 
     for filter_id, filter_elem in filters_by_id.items():
         label = f'filter #{filter_id}'
@@ -3054,17 +3286,32 @@ def project_filter_errors(root: ET.Element) -> list[str]:
             try:
                 params = parse_project_filter_params(filter_elem)
                 project_filter_drawingml_coordinates(params)
+                targets = filter_targets.get(filter_id, [])
+                if warnings is not None and targets and primitives == ['feGaussianBlur']:
+                    warnings.append(
+                        f'{label}: bare feGaussianBlur maps to a native glow. '
+                        'The object itself remains sharp.'
+                    )
+                for target in targets:
+                    matrix = accumulated_transform_matrix(target, parent_by_id)
+                    projected = parse_project_filter_params(filter_elem, matrix)
+                    project_filter_drawingml_coordinates(projected)
+                    if warnings is not None and projected['std_dev'] and is_nonuniform_scale_matrix(matrix):
+                        warnings.append(
+                            f'{_transform_element_label(target)} {label}: non-uniform scaling '
+                            'maps to one blur radius using the geometric mean of both scales'
+                        )
             except (TypeError, ValueError) as exc:
                 errors.add(f'{label} {exc}')
     return sorted(errors)
 
 
 def _is_compact_authored_preset_filter_target(elem: ET.Element) -> bool:
-    """Recognize one validated project-authored preset shape filter target."""
+    """Recognize one validated project-authored preset filter target."""
     if (
         _svg_element_tag(elem) != 'g'
         or elem.get('data-pptx-authoring') != 'preset'
-        or elem.get('data-pptx-object') != 'shape'
+        or elem.get('data-pptx-object') not in {'shape', 'connector'}
         or elem.get('data-pptx-part') is not None
     ):
         return False
@@ -3194,15 +3441,19 @@ def is_picture_effect_carrier(elem: ET.Element) -> bool:
         )
     if (
         _svg_element_tag(picture) != 'svg'
-        or owner_kind != 'picture'
-        or picture.get('data-pptx-object') != 'picture'
         or picture.get('viewBox') is None
         or picture.get('preserveAspectRatio') != 'none'
     ):
         return False
     shape_id = elem.get('data-pptx-shape-id')
-    if (
-        shape_id is None
+    if owner_kind is None:
+        # Authored crops have no imported picture identity. The nested SVG
+        # validator checks the full viewport and unit-image contract.
+        if picture.get('data-pptx-object') is not None or picture.get('overflow') != 'hidden':
+            return False
+    elif (
+        owner_kind != 'picture' or picture.get('data-pptx-object') != 'picture'
+        or shape_id is None
         or picture.get('data-pptx-shape-id') != shape_id
     ):
         return False
@@ -3373,6 +3624,40 @@ def unsafe_exported_font_faces(font_family_str: str) -> dict[str, str]:
     }
 
 
+def redundant_font_stack_faces(font_family_str: str) -> dict[str, list[str]]:
+    """Return same-script fallback lists where PPTX ignores later concrete faces.
+
+    DrawingML exports at most one concrete Latin face and one concrete EA face
+    per font stack, so listing multiple concrete faces for the same script
+    (e.g. ``PingFang SC, Microsoft YaHei, Source Han Sans CN`` or
+    ``Inter, Arial``) creates CSS-vs-PPTX drift.
+    """
+    if not font_family_str:
+        return {}
+    latin_faces: list[str] = []
+    ea_faces: list[str] = []
+    for raw in font_family_str.split(','):
+        face = raw.strip().strip("'\"")
+        if not face:
+            continue
+        canonical = _FONT_CANONICAL_NAMES.get(face.casefold(), face)
+        if canonical in SYSTEM_FONTS or canonical in GENERIC_FONT_MAP:
+            continue
+        win_face = FONT_FALLBACK_WIN.get(canonical, canonical)
+        if canonical in EA_FONTS or win_face in EA_FONTS:
+            if canonical not in ea_faces:
+                ea_faces.append(canonical)
+        else:
+            if canonical not in latin_faces:
+                latin_faces.append(canonical)
+    redundant: dict[str, list[str]] = {}
+    if len(latin_faces) > 1:
+        redundant['latin'] = latin_faces
+    if len(ea_faces) > 1:
+        redundant['ea'] = ea_faces
+    return redundant
+
+
 def _is_han_char(ch: str) -> bool:
     """Return whether one character belongs to a Han ideograph block."""
     cp = ord(ch)
@@ -3433,6 +3718,8 @@ def is_cjk_char(ch: str) -> bool:
         or 0x3100 <= cp <= 0x312F
         or 0x31A0 <= cp <= 0x31BF
         or 0x31C0 <= cp <= 0x31EF
+        or 0x3200 <= cp <= 0x33FF
+        or 0xFE30 <= cp <= 0xFE6F
         or 0xFF00 <= cp <= 0xFFEF
     )
 
@@ -3486,6 +3773,23 @@ def text_uses_rtl(text: str, default_language: str | None = None) -> bool:
         if direction == 'L':
             return False
     return bool(default_language and language_uses_rtl(default_language))
+
+
+_GREEK_CHAR_RE = re.compile(r'[\u0370-\u03ff\u1f00-\u1fff]')
+_MATH_SYMBOL_RE = re.compile(r'[±µΩ∆∑]')
+
+
+def _has_greek_word(text: str) -> bool:
+    """Require adjacent Greek letters so isolated variables stay language-neutral."""
+    previous = False
+    for ch in text:
+        if unicodedata.category(ch) == 'Mn':
+            continue
+        current = ch.isalpha() and _GREEK_CHAR_RE.match(ch) is not None
+        if current and previous:
+            return True
+        previous = current
+    return False
 
 
 def detect_text_lang(
@@ -3570,15 +3874,13 @@ def detect_text_lang(
             frozenset({'be', 'bg', 'kk', 'ky', 'mk', 'mn', 'ru', 'sr', 'uk'}),
             'ru-RU',
         )
-    if _contains_codepoint_range(text, (
-        (0x0370, 0x03FF),
-        (0x1F00, 0x1FFF),
-    )):
-        return _default_language_for_script(
-            default_language,
-            frozenset({'el'}),
-            'el-GR',
-        )
+    if _GREEK_CHAR_RE.search(text) or _MATH_SYMBOL_RE.search(text):
+        if _has_greek_word(text):
+            return _default_language_for_script(default_language, frozenset({'el'}), 'el-GR')
+        # Ignore variables and unit suffixes in "Σ 76M", but let ordinary
+        # words in "Revenue Δ 2026" reach the usual Latin-script check.
+        text = _MATH_SYMBOL_RE.sub('', _GREEK_CHAR_RE.sub('', text))
+        text = re.sub(r'(?<=\d)\s*[A-Za-z]+', '', text)
     if (
         default_language
         and language_base(default_language) in _NON_LATIN_SCRIPT_BASES
@@ -3829,13 +4131,24 @@ def primary_font_family(font_family: str | None) -> str:
     return str(font_family or '').split(',')[0].strip().strip('\'"').lower()
 
 
+def resolved_latin_font_family(font_family: str | None) -> str:
+    """Resolve the Latin typeface DrawingML actually emits for a font stack."""
+    raw = str(font_family or '').strip()
+    if not raw:
+        return ''
+    first = primary_font_family(raw)
+    if not first or first in GENERIC_FONT_MAP or first in {f.lower() for f in SYSTEM_FONTS}:
+        return first
+    return parse_font_family(raw)['latin'].strip().lower() or first
+
+
 def get_font_advances(
     font_family: str | None,
     font_weight: str = '400',
     font_style: str = 'normal',
 ) -> dict[str, float] | None:
-    """Return bundled glyph advances for the primary family and style."""
-    family = primary_font_family(font_family)
+    """Return bundled glyph advances for the resolved Latin family and style."""
+    family = resolved_latin_font_family(font_family)
     if not family:
         return None
 
@@ -3853,6 +4166,9 @@ def get_font_advances(
     return entry['advances'] if entry is not None else None
 
 
+_CJK_CONTEXT_QUOTES = frozenset({'\u201c', '\u201d', '\u2018', '\u2019'})
+
+
 @lru_cache(maxsize=4096)
 def _estimate_text_cluster_widths_cached(
     text: str,
@@ -3861,12 +4177,26 @@ def _estimate_text_cluster_widths_cached(
     font_family: str | None,
     font_style: str,
 ) -> tuple[float, ...]:
-    """缓存单段文本各字素簇的估算宽度，显著加速折行与质检热路径。"""
+    """缓存单段文本各字素簇的估算宽度，保留 CJK 引号与间隔号上下文规则。"""
     advances = get_font_advances(font_family, font_weight, font_style)
     bold = font_weight in ('bold', '600', '700', '800', '900')
+    clusters = _split_project_text_clusters_cached(text)
+    cjk_flags = [any(is_cjk_char(ch) for ch in cluster) for cluster in clusters]
     widths: list[float] = []
-    for cluster in _split_project_text_clusters_cached(text):
-        cjk = any(is_cjk_char(ch) for ch in cluster)
+    for idx, cluster in enumerate(clusters):
+        cjk = cjk_flags[idx]
+        prev_cjk = idx > 0 and cjk_flags[idx - 1]
+        next_cjk = idx + 1 < len(clusters) and cjk_flags[idx + 1]
+        if cluster in _CJK_CONTEXT_QUOTES and (prev_cjk or next_cjk):
+            # East Asian typography renders curly quotes adjacent to CJK glyphs
+            # at fullwidth 1.0em via the EA font rather than narrow Latin quotes.
+            widths.append(font_size)
+            continue
+        if cluster == '\u00b7' and prev_cjk and next_cjk:
+            # CJK name separator (e.g. 大卫·格芬) occupies at least 0.75em
+            # across EA/Latin font switches without widening Latin bullet dots.
+            widths.append(font_size * 0.75)
+            continue
         if advances is not None and not cjk and all(
             ch in advances and not _is_emoji_base(ch) and not _is_grapheme_extend(ch)
             for ch in cluster

@@ -2,22 +2,29 @@
 """
 PPT Master - Image Treatment
 
-Create a non-destructive PNG derivative from one project-local bitmap while
-preserving its display dimensions, alpha mask, and any matching web provenance.
+Create a non-destructive PNG or opaque JPEG derivative from one project-local
+bitmap. Record its lineage and any inherited web provenance in images/image_sources.json.
 
 Usage:
     python3 scripts/image_treat.py <project_path> <source> --output <filename.png> [options]
 
 Examples:
+    python3 scripts/image_treat.py projects/demo hero.jpg --output banner.png \
+        --crop-aspect 920x228 --focal 0.5,0.25 --fit 920x228
     python3 scripts/image_treat.py projects/demo hero.jpg --output hero_soft.png --blur 12
     python3 scripts/image_treat.py projects/demo hero.jpg --output hero_duotone.png \
         --contrast 1.1 --duotone "#14213D" "#FCA311"
+    python3 scripts/image_treat.py projects/demo hero.jpg --output cover.png \
+        --canvas-extend "16:9:#161614:right" --edge-fade "left:#161614:0.35-0.68"
 
 Dependencies:
-    Pillow; project image-search dependencies when copying web provenance
+    NumPy, Pillow and project image-search dependencies
 
-Treatments run in this fixed order: brightness, contrast, tone treatment
-(desaturate / grayscale / duotone), Gaussian blur, then --fit downscaling.
+After EXIF orientation, treatments run in this fixed order:
+focal crop -> brightness -> contrast -> warmth -> tint -> desaturate/grayscale/duotone
+-> blur -> canvas-extend -> edge-fade (in argument order) -> vignette -> fit.
+The crop takes the largest matching rectangle to the nearest pixel without
+resampling. Canvas extension keeps the whole image. Fit only downscales.
 """
 
 from __future__ import annotations
@@ -27,12 +34,17 @@ import copy
 import math
 import os
 import re
+import shutil
 import sys
 import tempfile
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from io import BytesIO
+from operator import mul
 from pathlib import Path
 from typing import Optional
 
+import numpy as np
 from PIL import (
     Image,
     ImageCms,
@@ -54,6 +66,7 @@ configure_utf8_stdio()
 
 
 _HEX_COLOR_RE = re.compile(r"^#?([0-9A-Fa-f]{6})$")
+_SIDES = {"left", "right", "top", "bottom"}
 
 
 def _read_sources_manifest(path: Path) -> dict:
@@ -65,7 +78,7 @@ def _read_sources_manifest(path: Path) -> dict:
 def _write_sources_manifest(path: Path, item: dict) -> Path:
     from image_search import write_sources_manifest
 
-    return write_sources_manifest(path, item)
+    return write_sources_manifest(path, item, replace_existing=False)
 
 
 def _finite_float(value: str) -> float:
@@ -99,6 +112,20 @@ def _unit_float(value: str) -> float:
     return number
 
 
+def _strength(value: str) -> float:
+    number = _finite_float(value)
+    if not 0 < number <= 1:
+        raise argparse.ArgumentTypeError("strength must be greater than 0 and at most 1")
+    return number
+
+
+def _warmth(value: str) -> float:
+    number = _finite_float(value)
+    if not -1 <= number <= 1:
+        raise argparse.ArgumentTypeError("warmth must be between -1 and 1")
+    return number
+
+
 _FIT_RE = re.compile(r"^(\d+)x(\d+)$")
 
 
@@ -112,6 +139,34 @@ def _fit_box(value: str) -> tuple[int, int]:
     return width, height
 
 
+def _crop_aspect(value: str) -> Fraction:
+    text = value.strip().lower()
+    if _FIT_RE.fullmatch(text):
+        parts = text.split("x")
+    elif re.fullmatch(r"[\d.]+\s*:\s*[\d.]+", text):
+        parts = text.split(":")
+    else:
+        raise argparse.ArgumentTypeError("expected W:H or WxH, e.g. 1.5:1 or 920x228")
+    try:
+        width, height = (Fraction(Decimal(part.strip())) for part in parts)
+    except (InvalidOperation, ValueError, OverflowError) as exc:
+        raise argparse.ArgumentTypeError(
+            f"Invalid aspect ratio '{value}'. Expected W:H or WxH with positive numbers."
+        ) from exc
+    if width <= 0 or height <= 0:
+        raise argparse.ArgumentTypeError(
+            f"Invalid aspect ratio '{value}'. Both sides must be positive."
+        )
+    return width / height
+
+
+def _focal(value: str) -> tuple[float, float]:
+    parts = value.split(",")
+    if len(parts) != 2:
+        raise argparse.ArgumentTypeError("expected FX,FY, e.g. 0.5,0.5")
+    return _unit_float(parts[0]), _unit_float(parts[1])
+
+
 def _hex_color(value: str) -> str:
     match = _HEX_COLOR_RE.fullmatch(value)
     if match is None:
@@ -119,11 +174,62 @@ def _hex_color(value: str) -> str:
     return f"#{match.group(1).upper()}"
 
 
+def _color(value: str, *, allow_transparent: bool = False) -> str:
+    if allow_transparent and value == "transparent":
+        return value
+    if not value.startswith("#") or not _HEX_COLOR_RE.fullmatch(value):
+        expected = "#RRGGBB or transparent" if allow_transparent else "#RRGGBB"
+        raise argparse.ArgumentTypeError(f"expected {expected}, got {value!r}")
+    return value.upper()
+
+
+def _tint(value: str) -> tuple[str, float]:
+    color, separator, strength = value.partition(":")
+    if not separator:
+        raise argparse.ArgumentTypeError("expected #RRGGBB:STRENGTH")
+    return _color(color), _strength(strength)
+
+
+def _edge_fade(value: str) -> tuple[str, str, float, float]:
+    parts = value.split(":")
+    if len(parts) != 3 or parts[0].lower() not in _SIDES:
+        raise argparse.ArgumentTypeError("expected left/right/top/bottom:TARGET:SPAN or SIDE:TARGET:START-END")
+    side, target, distances = parts
+    # A minus sign in a scientific exponent is part of the number.
+    bounds = re.split(r"(?<![eE])-", distances)
+    if len(bounds) == 1:
+        bounds.insert(0, "0")
+    if len(bounds) != 2:
+        raise argparse.ArgumentTypeError("expected SPAN or START-END")
+    start, end = map(_unit_float, bounds)
+    if start >= end:
+        raise argparse.ArgumentTypeError("expected 0 <= START < END <= 1")
+    return side.lower(), _color(target, allow_transparent=True), start, end
+
+
+def _canvas_extend(value: str) -> tuple[Fraction | tuple[int, int], str, str]:
+    parts = value.split(":")
+    if "x" in parts[0].lower():
+        size = _fit_box(parts[0])
+        rest = parts[1:]
+    else:
+        size = _crop_aspect(":".join(parts[:2]))
+        rest = parts[2:]
+    if len(rest) not in (1, 2):
+        raise argparse.ArgumentTypeError("expected WxH:BACKGROUND[:ALIGN] or W:H:BACKGROUND[:ALIGN]")
+    align = rest[1] if len(rest) == 2 else "center"
+    if align not in _SIDES and align != "center":
+        raise argparse.ArgumentTypeError("align must be left, right, top, bottom or center")
+    return size, _color(rest[0], allow_transparent=True), align
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Create a project-local PNG derivative. Processing order: brightness -> "
-            "contrast -> desaturate/grayscale/duotone -> blur."
+            "Create a project-local PNG or opaque JPEG derivative. Processing order:\n"
+            "focal crop -> brightness -> contrast -> warmth -> tint -> desaturate/grayscale/duotone\n"
+            "-> blur -> canvas-extend -> edge-fade -> vignette -> fit.\n"
+            "Warmth and tint cannot be used with grayscale or duotone."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -135,7 +241,28 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output",
         required=True,
-        help="New bare .png filename under <project_path>/images (or .jpg for an opaque photographic derivative such as a --fit downscale); existing files are never replaced.",
+        help=(
+            "New bare .png filename under <project_path>/images (or .jpg for an "
+            "opaque photograph). Existing files are never replaced."
+        ),
+    )
+    parser.add_argument(
+        "--crop-aspect",
+        type=_crop_aspect,
+        metavar="SPEC",
+        help=(
+            "Crop the largest rectangle at W:H or WxH (16:9, 1.5:1, 920x228), "
+            "rounded to whole pixels without resizing. Use --fit to downscale."
+        ),
+    )
+    parser.add_argument(
+        "--focal",
+        type=_focal,
+        metavar="FX,FY",
+        help=(
+            "Anchor --crop-aspect from left to right and top to bottom "
+            "(each 0..1, default 0.5,0.5). Requires --crop-aspect."
+        ),
     )
     parser.add_argument(
         "--brightness",
@@ -146,6 +273,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--contrast",
         type=_positive_float,
         help="Contrast factor greater than 0; 1 is unchanged.",
+    )
+    parser.add_argument(
+        "--warmth", type=_warmth, metavar="DELTA",
+        help="Shift midtones from cooler (-1) to warmer (+1). 0 is unchanged.",
+    )
+    parser.add_argument(
+        "--tint", type=_tint, metavar="SPEC",
+        help="Blend toward #RRGGBB:STRENGTH (0 < strength <= 1).",
     )
     tone_group = parser.add_mutually_exclusive_group()
     tone_group.add_argument(
@@ -171,14 +306,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Gaussian blur radius greater than or equal to 0; 0 is unchanged.",
     )
     parser.add_argument(
+        "--canvas-extend", type=_canvas_extend, metavar="SPEC",
+        help=(
+            "Pad to W:H (exact ratio) or fit inside WxH (pixels) without cropping or enlarging. "
+            "Use SIZE:BACKGROUND[:ALIGN], e.g. 16:9:#161614:right or 1280x720:transparent. "
+            "Align left, right, top, bottom or center (default)."
+        ),
+    )
+    parser.add_argument(
+        "--edge-fade", type=_edge_fade, action="append", default=[], metavar="SPEC",
+        help=(
+            "Fade inward from left, right, top or bottom toward #RRGGBB or transparent. "
+            "Use SIDE:TARGET:START-END or SIDE:TARGET:SPAN (0..1). Repeat in compositing order."
+        ),
+    )
+    parser.add_argument(
+        "--vignette", type=_strength, metavar="STRENGTH",
+        help="Darken the outer ellipse (0 < strength <= 1), preserving alpha.",
+    )
+    parser.add_argument(
         "--fit",
         type=_fit_box,
         default=None,
         metavar="WxH",
         help=(
-            "Downscale so the image fits inside WIDTHxHEIGHT pixels, preserving "
-            "aspect ratio and alpha; never upscales. Use it to bring an "
-            "oversized generated image down to its planned on-slide size."
+            "Downscale the resulting image to fit inside WIDTHxHEIGHT pixels, "
+            "preserving aspect ratio and alpha. These are maximum dimensions. "
+            "Never upscales."
         ),
     )
     return parser
@@ -252,10 +406,22 @@ def _resolve_paths(project_value: str, source_name: str, output_name: str) -> tu
 
 def _treatment_plan(args: argparse.Namespace) -> list[dict]:
     plan: list[dict] = []
+    if args.crop_aspect is not None:
+        ratio = args.crop_aspect
+        plan.append({
+            "operation": "crop_aspect",
+            "aspect": f"{ratio.numerator}:{ratio.denominator}",
+            "focal": args.focal,
+        })
     if args.brightness is not None and args.brightness != 1:
         plan.append({"operation": "brightness", "factor": args.brightness})
     if args.contrast is not None and args.contrast != 1:
         plan.append({"operation": "contrast", "factor": args.contrast})
+    if args.warmth:
+        plan.append({"operation": "warmth", "delta": args.warmth})
+    if args.tint is not None:
+        color, strength = args.tint
+        plan.append({"operation": "tint", "color": color, "strength": strength})
     if args.desaturate is not None and args.desaturate > 0:
         plan.append({"operation": "desaturate", "amount": args.desaturate})
     elif args.grayscale:
@@ -270,14 +436,42 @@ def _treatment_plan(args: argparse.Namespace) -> list[dict]:
         )
     if args.blur is not None and args.blur > 0:
         plan.append({"operation": "blur", "radius": args.blur})
+    if args.canvas_extend is not None:
+        size, background, align = args.canvas_extend
+        if isinstance(size, Fraction):
+            dimensions = {"aspect": f"{size.numerator}:{size.denominator}"}
+        else:
+            dimensions = {"width": size[0], "height": size[1]}
+        plan.append({
+            "operation": "canvas_extend", **dimensions, "background": background, "align": align,
+        })
+    for side, target, start, end in args.edge_fade:
+        plan.append({
+            "operation": "edge_fade", "side": side, "target": target, "start": start, "end": end,
+        })
+    if args.vignette is not None:
+        plan.append({"operation": "vignette", "strength": args.vignette})
     if args.fit is not None:
         plan.append({"operation": "fit", "width": args.fit[0], "height": args.fit[1]})
     if not plan:
         raise ValueError(
             "select at least one effective treatment; identity values such as "
-            "--brightness 1, --desaturate 0, or --blur 0 do not change the image"
+            "--brightness 1, --warmth 0, --desaturate 0, or --blur 0 do not change the image"
         )
     return plan
+
+
+def _crop_box(
+    width: int, height: int, aspect: Fraction, focal: tuple[float, float],
+) -> tuple[int, int, int, int]:
+    """Keep the limiting edge and anchor the remaining span to whole pixels."""
+    if width > height * aspect:
+        crop_width = max(1, round(height * aspect))
+        left = round((width - crop_width) * focal[0])
+        return left, 0, left + crop_width, height
+    crop_height = max(1, round(width / aspect))
+    top = round((height - crop_height) * focal[1])
+    return 0, top, width, top + crop_height
 
 
 def _validate_blur_radius(radius: Optional[float], width: int, height: int) -> None:
@@ -321,7 +515,9 @@ def _convert_duotone_source_to_srgb(image: Image.Image) -> tuple[Image.Image, by
     return converted, output_icc
 
 
-def _has_alpha(image: Image.Image) -> bool:
+def _has_alpha(image: Image.Image, *, keep_opaque: bool = False) -> bool:
+    if keep_opaque:
+        return "A" in image.getbands() or "transparency" in image.info
     if "A" in image.getbands():
         with image.getchannel("A") as alpha:
             return alpha.getextrema()[0] < 255
@@ -329,6 +525,119 @@ def _has_alpha(image: Image.Image) -> bool:
         with image.convert("RGBA") as rgba:
             return rgba.getextrema()[3][0] < 255
     return False
+
+
+def _adjust_contrast(rgb: Image.Image, alpha: Image.Image | None, factor: float) -> Image.Image:
+    """Use the visible luminance mean as the contrast pivot."""
+    if alpha is None:
+        return ImageEnhance.Contrast(rgb).enhance(factor)
+    weights = alpha.tobytes()
+    coverage = sum(weights)
+    if not coverage:
+        return rgb
+    with ImageOps.grayscale(rgb) as luminance:
+        mean = sum(map(mul, luminance.tobytes(), weights)) / coverage
+    with Image.new("RGB", rgb.size, (int(mean + 0.5),) * 3) as pivot:
+        return Image.blend(pivot, rgb, factor)
+
+
+def _adjust_warmth(rgb: Image.Image, delta: float) -> Image.Image:
+    """Shift red and blue by up to 10% of full scale, tapering to zero at black and white."""
+    levels = np.arange(256)
+    c = levels / 255
+    shift = 0.10 * 255 * delta * 4 * c * (1 - c)
+    table = np.concatenate((levels + shift, levels, levels - shift))
+    return rgb.point(np.rint(table).astype(np.uint8).tolist())
+
+
+def _blur_visible(rgb: Image.Image, alpha: Image.Image | None, radius: float) -> Image.Image:
+    """Blur premultiplied color and coverage together, then restore straight RGB."""
+    blur = ImageFilter.GaussianBlur(radius=radius)
+    if alpha is None:
+        return rgb.filter(blur)
+    with rgb.convert("RGBA") as rgba:
+        rgba.putalpha(alpha)
+        with rgba.convert("RGBa") as premultiplied, premultiplied.filter(blur) as blurred:
+            with blurred.convert("RGBA") as normalized:
+                return normalized.convert("RGB")
+
+
+def _fit_inside(image: Image.Image, box: tuple[int, int]) -> Image.Image:
+    width, height = image.size
+    if width <= box[0] and height <= box[1]:
+        return image
+    scale = min(box[0] / width, box[1] / height)
+    size = max(1, round(width * scale)), max(1, round(height * scale))
+    # Pillow resamples RGBA through premultiplied RGBa for non-nearest filters.
+    return image.resize(size, Image.Resampling.LANCZOS)
+
+
+def _extend_canvas(
+    image: Image.Image, size: Fraction | tuple[int, int], background: str, align: str,
+) -> Image.Image:
+    if isinstance(size, Fraction):
+        # Only integer multiples of the reduced ratio match it exactly.
+        w, h = size.numerator, size.denominator
+        multiple = max((image.width + w - 1) // w, (image.height + h - 1) // h)
+        width, height = w * multiple, h * multiple
+    else:
+        width, height = size
+    if Image.MAX_IMAGE_PIXELS and width * height > Image.MAX_IMAGE_PIXELS:
+        raise ValueError("--canvas-extend exceeds Pillow's pixel limit. Use a smaller size or simpler ratio.")
+    image = _fit_inside(image, (width, height))
+    dx, dy = width - image.width, height - image.height
+    x = {"left": 0, "right": dx}.get(align, dx // 2)
+    y = {"top": 0, "bottom": dy}.get(align, dy // 2)
+    if background == "transparent":
+        canvas = Image.new("RGBA", (width, height))
+    else:
+        canvas = Image.new(image.mode, (width, height), background)
+    if image.mode == "RGBA":
+        canvas.alpha_composite(image, (x, y))
+    else:
+        canvas.paste(image, (x, y))
+    return canvas
+
+
+def _smoothstep(values: np.ndarray, start: float, end: float) -> np.ndarray:
+    t = (np.clip(values, start, end) - start) / (end - start)
+    return t * t * (3 - 2 * t)
+
+
+def _fade_edge(image: Image.Image, side: str, target: str, start: float, end: float) -> Image.Image:
+    horizontal = side in {"left", "right"}
+    distance = np.linspace(0, 1, image.width if horizontal else image.height)
+    if side in {"right", "bottom"}:
+        distance = distance[::-1]
+    keep = _smoothstep(distance, start, end)
+    keep = keep[None, :] if horizontal else keep[:, None]
+    if target == "transparent":
+        alpha = np.asarray(image.getchannel("A")) if image.mode == "RGBA" else 255
+        faded = np.rint(alpha * keep).astype(np.uint8)
+        image.putalpha(Image.fromarray(np.broadcast_to(faded, (image.height, image.width))))
+        return image
+
+    strip = Image.fromarray(np.rint(255 * (1 - keep)).astype(np.uint8))
+    mask = strip.resize(image.size, Image.Resampling.NEAREST)
+    if image.mode == "RGB":
+        image.paste(target, (0, 0, *image.size), mask)
+        return image
+    with Image.new("RGBA", image.size, target) as overlay:
+        overlay.putalpha(mask)
+        return Image.alpha_composite(image, overlay)
+
+
+def _apply_vignette(image: Image.Image, strength: float) -> Image.Image:
+    # Sample both edges symmetrically at +/- one radius. A single pixel is centered.
+    def axis(length: int) -> np.ndarray:
+        return np.linspace(-1, 1, length, dtype=np.float32) if length > 1 else np.zeros(1)
+
+    radius = np.hypot(axis(image.height)[:, None], axis(image.width))
+    factor = 1 - strength * _smoothstep(radius, 0.55, 1.414)
+    pixels = np.array(image)
+    for channel in range(3):
+        pixels[..., channel] = np.rint(pixels[..., channel] * factor)
+    return Image.fromarray(pixels)
 
 
 def _apply_treatments(
@@ -350,13 +659,29 @@ def _apply_treatments(
             oriented = ImageOps.exif_transpose(source)
             try:
                 oriented.load()
+                if args.crop_aspect is not None:
+                    cropped = oriented.crop(_crop_box(*oriented.size, args.crop_aspect, args.focal))
+                    oriented.close()
+                    oriented = cropped
                 normalized = normalize_grayscale_depth(oriented, source_format=source.format)
                 if normalized is not oriented:
                     oriented.close()
                     oriented = normalized
                 width, height = oriented.size
                 _validate_blur_radius(args.blur, width, height)
-                has_alpha = _has_alpha(oriented)
+                if (
+                    args.fit is not None and width <= args.fit[0] and height <= args.fit[1]
+                    and source.format == "JPEG" and getattr(args, "output_format", "PNG") == "JPEG"
+                    and source.getexif().get(274, 1) == 1 and len(_treatment_plan(args)) == 1
+                ):
+                    shutil.copyfile(source_path, temporary_path)
+                    return width, height
+                # A focal crop may exclude every transparent pixel. Preserve the
+                # channel in PNG while allowing an entirely opaque JPEG crop.
+                has_alpha = _has_alpha(
+                    oriented,
+                    keep_opaque=args.crop_aspect is not None and args.output_format == "PNG",
+                )
                 rgba = oriented.convert("RGBA") if has_alpha else None
                 alpha = rgba.getchannel("A") if rgba is not None else None
                 if args.duotone is not None:
@@ -366,10 +691,18 @@ def _apply_treatments(
                     icc_profile = oriented.info.get("icc_profile") if keep_icc else None
                     rgb = rgba.convert("RGB") if rgba is not None else oriented.convert("RGB")
 
+                # Coverage is now separate. A new color must never activate an unused PNG tRNS key.
+                rgb.info.pop("transparency", None)
                 if args.brightness is not None and args.brightness != 1:
                     rgb = ImageEnhance.Brightness(rgb).enhance(args.brightness)
                 if args.contrast is not None and args.contrast != 1:
-                    rgb = ImageEnhance.Contrast(rgb).enhance(args.contrast)
+                    rgb = _adjust_contrast(rgb, alpha, args.contrast)
+                if args.warmth:
+                    rgb = _adjust_warmth(rgb, args.warmth)
+                if args.tint is not None:
+                    color, strength = args.tint
+                    with Image.new("RGB", rgb.size, color) as tint:
+                        rgb = Image.blend(rgb, tint, strength)
                 if args.desaturate is not None and args.desaturate > 0:
                     rgb = ImageEnhance.Color(rgb).enhance(1 - args.desaturate)
                 elif args.grayscale:
@@ -381,30 +714,27 @@ def _apply_treatments(
                         white=args.duotone[1],
                     )
                 if args.blur is not None and args.blur > 0:
-                    rgb = rgb.filter(ImageFilter.GaussianBlur(radius=args.blur))
+                    rgb = _blur_visible(rgb, alpha, args.blur)
 
                 result = rgb.convert("RGBA") if alpha is not None else rgb
                 if alpha is not None:
                     result.putalpha(alpha)
+                if args.canvas_extend is not None:
+                    result = _extend_canvas(result, *args.canvas_extend)
+                for fade in args.edge_fade:
+                    result = _fade_edge(result, *fade)
+                if args.vignette is not None:
+                    result = _apply_vignette(result, args.vignette)
+                # Test actual coverage after compositing, before resizing can erase a tiny hole.
+                if args.output_format == "JPEG" and _has_alpha(result):
+                    raise ValueError(
+                        "JPEG output cannot hold the source's transparency or transparent "
+                        "treatments. Use a .png output instead."
+                    )
                 if args.fit is not None:
-                    fit_w, fit_h = args.fit
-                    scale = min(fit_w / width, fit_h / height, 1.0)
-                    if scale < 1.0:
-                        new_size = (
-                            max(1, round(width * scale)),
-                            max(1, round(height * scale)),
-                        )
-                        resized = result.resize(new_size, Image.Resampling.LANCZOS)
-                        if result is not rgb:
-                            result.close()
-                        result = resized
-                        width, height = new_size
-                if getattr(args, "output_format", "PNG") == "JPEG":
-                    if alpha is not None:
-                        raise ValueError(
-                            "JPEG output cannot hold the source's transparency; "
-                            "use a .png output for this source"
-                        )
+                    result = _fit_inside(result, args.fit)
+                width, height = result.size
+                if args.output_format == "JPEG":
                     save_options = {"format": "JPEG", "quality": 90, "optimize": True}
                     if result.mode != "RGB":
                         converted = result.convert("RGB")
@@ -447,11 +777,9 @@ def _prepare_provenance(
     source_name: str,
     output_name: str,
     treatments: list[dict],
-) -> Optional[dict]:
+) -> dict:
     if manifest_path.is_symlink():
         raise ValueError(f"image source manifest must not be a symlink: {manifest_path}")
-    if not manifest_path.exists():
-        return None
 
     payload = _read_sources_manifest(manifest_path)
     items = payload.get("items") or []
@@ -470,30 +798,23 @@ def _prepare_provenance(
                     "source filename casing does not match image_sources.json: "
                     f"{source_name!r} vs {filename!r}"
                 )
+            if "derived_from" in item:
+                raise ValueError(
+                    f"{source_name!r} is already a derivative; apply all treatments "
+                    "to the original bitmap in one call"
+                )
             source_item = item
 
-    if source_item is None:
-        return None
-    derived_item = copy.deepcopy(source_item)
+    derived_item = {}
+    if source_item is not None:
+        derived_item = copy.deepcopy(source_item)
+        derived_item["attribution_text"] = _rewrite_attribution_text(
+            source_item, source_name, output_name,
+        )
     derived_item["filename"] = output_name
-    derived_item["attribution_text"] = _rewrite_attribution_text(
-        source_item,
-        source_name,
-        output_name,
-    )
     derived_item["derived_from"] = source_name
     derived_item["treatments"] = copy.deepcopy(treatments)
     return derived_item
-
-
-def _assert_manifest_output_absent(manifest_path: Path, output_name: str) -> None:
-    payload = _read_sources_manifest(manifest_path)
-    for item in payload.get("items") or []:
-        filename = item.get("filename")
-        if isinstance(filename, str) and filename.casefold() == output_name.casefold():
-            raise RuntimeError(
-                f"output already has an image_sources.json record: {filename!r}"
-            )
 
 
 def _is_staged_output(temporary_path: Path, output_path: Path) -> bool:
@@ -507,7 +828,7 @@ def _write_derivative(
     source_path: Path,
     output_path: Path,
     manifest_path: Path,
-    provenance_item: Optional[dict],
+    provenance_item: dict,
     args: argparse.Namespace,
 ) -> None:
     fd, temporary_name = tempfile.mkstemp(
@@ -519,10 +840,8 @@ def _write_derivative(
     temporary_path = Path(temporary_name)
     try:
         width, height = _apply_treatments(source_path, temporary_path, args)
-        if provenance_item is not None:
-            provenance_item["width"] = width
-            provenance_item["height"] = height
-            _assert_manifest_output_absent(manifest_path, output_path.name)
+        provenance_item["width"] = width
+        provenance_item["height"] = height
         _assert_output_absent(output_path)
         try:
             os.chmod(temporary_path, 0o644)
@@ -534,23 +853,21 @@ def _write_derivative(
             raise RuntimeError(
                 f"output appeared during processing and will not be replaced: {output_path}"
             ) from exc
-        if provenance_item is not None:
+        try:
+            if not _is_staged_output(temporary_path, output_path):
+                raise RuntimeError(
+                    f"installed output changed before provenance commit: {output_path}"
+                )
+            _write_sources_manifest(manifest_path, provenance_item)
+        except Exception as exc:
             try:
-                if not _is_staged_output(temporary_path, output_path):
-                    raise RuntimeError(
-                        f"installed output changed before provenance commit: {output_path}"
-                    )
-                _assert_manifest_output_absent(manifest_path, output_path.name)
-                _write_sources_manifest(manifest_path, provenance_item)
-            except Exception as exc:
-                try:
-                    if _is_staged_output(temporary_path, output_path):
-                        output_path.unlink()
-                except OSError as cleanup_exc:
-                    raise RuntimeError(
-                        f"manifest update failed and output rollback also failed: {cleanup_exc}"
-                    ) from exc
-                raise RuntimeError(f"manifest update failed; output was rolled back: {exc}") from exc
+                if _is_staged_output(temporary_path, output_path):
+                    output_path.unlink()
+            except OSError as cleanup_exc:
+                raise RuntimeError(
+                    f"manifest update failed and output rollback also failed: {cleanup_exc}"
+                ) from exc
+            raise RuntimeError(f"manifest update failed; output was rolled back: {exc}") from exc
     finally:
         try:
             temporary_path.unlink()
@@ -561,6 +878,12 @@ def _write_derivative(
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.focal is not None and args.crop_aspect is None:
+        parser.error("--focal requires --crop-aspect")
+    if (args.warmth is not None or args.tint is not None) and (args.grayscale or args.duotone):
+        parser.error("--warmth and --tint cannot be combined with --grayscale or --duotone")
+    if args.focal is None:
+        args.focal = (0.5, 0.5)
     try:
         images_path, source_path, output_path = _resolve_paths(
             args.project_path,

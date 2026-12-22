@@ -1,7 +1,7 @@
 # Project Tools
 
-> **Import boundary**: move only sources already under the repository's
-> `projects/` tree. Copy every other local path, even when `--move` is supplied.
+> **`import-sources`** moves only sources already under the repository's
+> `projects/` tree. It copies every other local path, even when `--move` is supplied.
 > Use `--copy` to preserve a projects-local source.
 
 Project tools create, validate, and inspect the standard PPT Master workspace.
@@ -11,11 +11,15 @@ Project tools create, validate, and inspect the standard PPT Master workspace.
 Main entry point for project setup and validation.
 
 ```bash
-python3 scripts/project_manager.py init <project_name> [--format <registered_format>]
-python3 scripts/project_manager.py import-sources <project_path> <source1_or_dir> [<source2_or_dir> ...] [--no-image-propagation]
-python3 scripts/project_manager.py scaffold-spec <project_path>  # optional manual helper
-python3 scripts/project_manager.py scaffold-lock <project_path>  # optional manual helper
+python3 scripts/project_manager.py init <project_name> [--quick-generate] [--format <registered_format>]
+python3 scripts/project_manager.py import-sources <project_path> <sources...> [--move | --copy] [--no-image-propagation]
+python3 scripts/project_manager.py inspect-reference <project_path> <ref1.pptx> [ref2.pptx ...] [--skip-preview] [--json]
+# Guided Mode after any requested review
+python3 scripts/project_manager.py compile-lock <project_path> [--json]
 python3 scripts/project_manager.py validate <project_path>
+# Both modes after authoring
+python3 scripts/project_manager.py quick-verify <project_path> [options]
+python3 scripts/project_manager.py reconstruct-spec <project_path> [--output-dir <dir>] [--json]
 python3 scripts/project_manager.py info <project_path>
 python3 scripts/project_manager.py page-context <project_path> P07 [--pretty] [--record-usage]
 python3 scripts/project_manager.py page-context-report <project_path>
@@ -23,13 +27,16 @@ python3 scripts/project_manager.py page-context-report <project_path>
 
 Notes:
 
+- Skip `import-sources` for chat-only content. SVG, EMF and WMF analysis uses
+  intrinsic bounds first and the manifest display ratio only as a fallback.
 - `import-sources --no-image-propagation` keeps extracted companion assets and
   their Markdown references in `sources/`, skipping their copy/manifest merge
   into the runtime `images/` pool. Create Template project-scope reference
-  intake requires this switch; see [Create Template §1A](../../workflows/create-template.md#1a-pptx-reference).
+  intake requires this switch. See
+  [Create Template §1A](../../workflows/create-template.md#1a-pptx-reference-single-or-multiple).
   Generate keeps the default propagation. It covers
-  new conversions and existing companion Markdown. Explicit bitmap inputs
-  still enter `images/`; the switch does not clean up images imported earlier.
+  new conversions and existing companion Markdown. Explicit image inputs
+  still enter `images/`. Previously imported images remain in place.
 - A moved topic-research pair `projects/<slug>.md` takes its sibling
   `projects/<slug>_web_sources/` along to `analysis/research_web_sources/`.
 - Local sources under `projects/` are moved into the target project unless
@@ -42,21 +49,30 @@ Notes:
   when the actual canvas exactly matches a registered format.
 - Without `--format`, `init` creates `<name>_<YYYYMMDD>`; a name that already
   ends in `_<YYYYMMDD>` is used as-is (no second date). Authoring records the
-  canvas in `spec_lock.md` for Default Generate or the first SVG for Quick
-  Generate.
+  canvas in the first SVG for Quick Mode or the Design Spec and compiled
+  `spec_lock.md` for Guided Mode.
 - With `--format`, `init` preserves the registered form
   `<name>_<format>_<YYYYMMDD>` and normalizes aliases such as `xhs`.
-- `init --quick-generate`: `svg_output/` plus
-  `validation/workflow.log`; no README
-- Files outside `projects/` are always copied into `sources/`
+- Quick Mode (default) uses `init --quick-generate` to create `svg_output/`
+  and `validation/workflow.log` without a README.
+- `import-sources` always copies files outside `projects/` into `sources/`.
 - `--move` applies only to sources under the repository's `projects/` tree
-- A directly supplied supported bitmap is also copied into `images/` with a
-  collision-safe basename while its original remains archived in `sources/`
-- SVG/EMF/WMF inputs stay source assets unless a converter manifest supplies
-  display metadata. Embedded Office vectors extracted from DOCX/PPTX land in
-  `images/` with `image_manifest.json` as first-class image assets and are
-  never converted to PNG; a blank browser preview of an EMF/WMF is expected.
-  Export behavior for them: [`svg-pipeline.md`](svg-pipeline.md)
+- Supplied bitmaps and SVG/EMF/WMF files keep their original format in
+  `sources/` and get collision-safe names in `images/`. Converter companions
+  use `image_manifest.json` to propagate extracted assets. For an article
+  without that manifest, pass both `article.md` and `article_files/`.
+  EMF/WMF files can appear blank in a browser. See [native export](svg-pipeline.md).
+- When a batch stages images, [the importer](../project_management/imported_images.py)
+  atomically appends missing filenames to [`images/image_sources.json`](image.md#image_sourcesjson-format).
+  It preserves existing records and metadata, matches filenames case-insensitively
+  and rejects a damaged manifest. Each new `items` entry records the runtime
+  filename, project-relative archived `source_path`, dimensions, `status: Existing`,
+  `provider: provided`, `selection_method: imported-source` and `license_tier: manual`.
+  No credit is inferred. Review rights before external use.
+- The same batch runs [`analyze_images.py`](../analyze_images.py) once for
+  the whole image pool and refreshes `analysis/image_analysis.csv`. The
+  `Images staged` line reports the batch count and flags unreadable inputs
+  whose dimensions could not be recorded. Text-only imports skip this work.
 - Directory inputs are expanded non-recursively. After Step 1 conversion,
   pass the source file/directory once when generated Markdown lives beside the
   original source. If Step 1 used `-o` to write Markdown elsewhere, pass both
@@ -76,54 +92,240 @@ Notes:
 - Files already under `projects/` move into `sources/` by default. Pass `--copy`
   to preserve them in place.
 - `--move` and `--copy` are mutually exclusive.
-- Normal Generate authoring reads `templates/design_spec_reference.md`, writes
-  the complete `design_spec.md` from scratch, then reads
-  `templates/spec_lock_reference.md` and writes the complete lock projection.
-  It does not call either scaffold command.
-- Optional `scaffold-spec` creates `design_spec.md` from
-  `templates/scaffolds/design_spec.md`; `scaffold-lock` creates `spec_lock.md`
-  from `templates/scaffolds/spec_lock.md`. Both substitute project/canvas
-  metadata deterministically, require a registered format in the project
-  directory name, and refuse to overwrite an existing artifact.
+- In Guided Mode, `design_spec.md` is the source of truth. Record confirmed constraints and
+  leave unrestricted visual choices blank or omitted. In §I, `Outline Mode`
+  defaults to `planned` for older specs. An `unrestricted` outline leaves
+  the detailed §IX roster open. `compile-lock` validates the spec and atomically
+  derives `spec_lock.md`. Its JSON receipt lists the path, outline mode, page
+  count and which sections are locked or unrestricted.
+  Both explicit outline modes require non-empty `Required Coverage`,
+  `AI Image Acquisition Path`, `Spec Refinement`,
+  `Speaker Notes`, `Custom Animations` and `Narration Audio` in §I.
+  Write each prohibition under `## Forbidden` as `- <rule> (user)`.
+- For structured reuse, record `Template Reuse Scope` (`layout` or `mirror`)
+  and `Template Adherence` (`strict` or `adaptive`) in §I. Declare the installed
+  SVG basename in each planned §IX Slide's `Prototype` field. A complete
+  numbered one-to-one roster also permits automatic matching. Adaptive changes
+  can declare `## pptx_layouts` and `## page_pptx_layouts` mappings.
+  Visual-only reuse (`style` or `visual-only`) compiles to flat mode.
+- §I `Image Usage` accepts `unrestricted`, `none` or a comma-separated selection
+  of `provided`, `ai`, `web` and `placeholder`. Supplied images use `user` in §VIII.
+  `provided` also permits local `script` outputs. With `none`, omit §VIII
+  and any on-demand image placements, including `geo_map.py` maps.
+  `AI Image Acquisition Path` accepts `auto`, `api`, `host-native` or `manual`.
+  Only projects excluding AI may use `none` for this path. Multiple §VIII
+  tables can use separate headers and escaped pipes (`\|`) in descriptions.
+- `scaffold-spec` is an optional starting point. The standalone `scaffold-lock`
+  command supports older manually maintained artifacts. Both require a registered
+  format in the directory name and refuse to overwrite an existing file.
+  For a current Guided project, use `compile-lock` after approval.
 - `validate` parses the existing Markdown artifacts against
   `templates/schemas/design_spec.schema.json` and
   `templates/schemas/spec_lock.schema.json`. It reports missing sections and
-  fields, including per-slide `Audience move` and `Relationships` lines,
+  fields, including planned slides' `Audience move` and `Relationships` lines,
   illegal enums, malformed page keys, and unmet conditional sections.
-  When optional custom reference lists are present, it also requires every id
-  to resolve to the matching mode, visual-style, or image-rendering catalog,
-  rejects duplicates, and rejects reference rows on non-custom selections;
-  under `## forbidden` on versioned locks, every non-empty, non-baseline list
-  item must end with `(user)`;
-  it does not rewrite either artifact or compare their values for textual
-  equality. It also does not prove final-confirmation → Design Spec fidelity or
-  Design Spec/context → lock semantic fidelity; Generate Step 4 owns those two
-  gates before this structural validation. Validation reads the planning
-  artifacts only and never reopens `confirm_ui/result.json`; the final result is
-  consumed once into the Design Spec before validation begins. The design schema is structural lint for
-  the human-readable brief; the lock schema owns machine execution values. For
+  Built-in selectors and optional custom references must resolve to the matching
+  mode, visual-style or image-rendering catalog. Only custom selections accept
+  reference lists, and each list must contain distinct IDs. System emoji select
+  no bundled SVG library and compile to `icons.library: none`.
+  Validation leaves both files unchanged. It checks the compiled projection
+  for current versioned specs and reports a missing or stale lock. A lock with
+  `## project` requires `design_spec.md`. Validation never reopens `confirm_ui/result.json`.
+  Review the spec against the confirmed choices before compilation. For
   structured template use, strict input prototypes must match their assigned
   Master/Layout; adaptive input prototypes retain the assigned Master while a
   new output Layout already declared by Strategist is cross-validated after its
-  generated SVG exists. Versioned
+  generated SVG exists.
   Direct-authored current artifacts and optional scaffolds carry the schema
   marker. Markerless legacy artifacts are left on
   their prior validation path with a warning;
   malformed or unsupported markers are errors.
-- PPTX-family inputs are enriched automatically under `analysis/` with
+- `import-sources` enriches PPTX-family content inputs under `analysis/` with
   per-deck `<stem>.identity.json` / `<stem>.slide_library.json` plus the shared
   multi-deck index `source_profile.json` (`decks[]`).
   Multi-deck per project: `<stem>` is the archived stem, including any collision
   suffix. Each deck gets its own artifacts and `decks[]` entry; re-running
   intake for an existing archived stem replaces its entry.
 
+### Inspect one-off visual references
+
+Use `inspect-reference` in Quick or Guided Mode to study the look of existing
+decks while writing new content. Pass only content sources to `import-sources`.
+For a reusable template across projects, use [Create Template](../../workflows/create-template.md).
+
+```bash
+python3 scripts/project_manager.py inspect-reference "projects/demo" "Brand brief.pptx" "Annual report.pptx" --json
+```
+
+The project directory must exist. The command reads each local `.pptx` in place
+and leaves the project's `sources/`, `images/` and `svg_output/` unchanged.
+Each deck gets a separate `analysis/reference_decks/<slug>/` workspace, including
+the [template importer's](../pptx_template_import.py) own `sources/source.pptx`
+copy. Distinct files with the same stem get suffixes such as `_2` and `_3`.
+Inspecting the same resolved path again replaces its generated workspace.
+
+- `analysis/reference_decks/index.json` lists all inspected decks in `references`.
+  With `--json`, stdout contains one object with `index_path` and the `references`
+  from this call. Each entry links to its `summary_path` and optional `contact_sheet`.
+  Output paths are project-relative except for each slide's `svg_file`, which
+  is relative to the deck's `output_dir`.
+- `summary.json` gives canvas and structure counts, theme colors and fonts,
+  the 12 most frequent six-digit colors and 8 most frequent font stacks declared
+  in `authoring-svg/slide_*.svg`, and per-slide layouts, text samples and images.
+  Inspect `svg/` and `analysis/manifest.json` for master and layout details.
+- `reusable_images` lists extracted assets by descending area with dimensions,
+  aspect ratio, byte size, slide numbers, and master/layout provenance
+  (`used_in_masters`, `used_in_layouts`, `from_master_or_layout`).
+  `canvas_sized_image_count` counts assets at least as wide and tall as the
+  reference canvas; `master_layout_image_count` counts assets referenced by a
+  master or layout. When raster assets exist, Pillow also renders a compact
+  `assets_sheet.png` thumbnail sheet (`assets_sheet`) with `[M/L]` tags and
+  zero LibreOffice dependency.
+- A successful LibreOffice render sets `preview_status` to `passed` and writes
+  `preview/contact_sheet.png`. With `--skip-preview` the status is `skipped`.
+  Without LibreOffice it is `skipped_no_libreoffice`. A render error returns
+  `failed` with a short `preview_error`. Skipped and failed previews keep
+  the extracted visuals and set `contact_sheet` to `null`.
+
+### Verify a Quick or Guided Mode draft
+
+```bash
+python3 scripts/project_manager.py quick-verify "<project_path>" [--mode {auto,quick,guided}] \
+  [--native-charts-and-tables] [--with-notes | --no-notes] \
+  [--animation-config PATH | --with-animations | --no-animations] \
+  [-a EFFECT] [--animation-duration SEC] [--animation-trigger START] [--animation-stagger SEC] \
+  [-t TRANSITION] [--transition-duration SEC] [--auto-advance SEC] [--kiosk] \
+  [--recorded-narration DIR] [--narration-audio-dir DIR] [--use-narration-timings] \
+  [--narration-padding SEC] [--narration-start-floor SEC] [--inherit-motion-from REPORT] \
+  [--conversion-trace [PATH]] [--reflow-text] [--no-merge] [--image-sizing {cap,display}] \
+  [--skip-preview] [--skip-expand] [--json]
+```
+
+Use [`quick-verify`](../project_management/quick_verify.py) for either mode.
+The default `--mode auto` selects Guided Mode for a versioned Design Spec or
+an existing lock. A missing lock for a versioned spec blocks verification
+before expansion. Run `project_manager.py compile-lock` and then `validate`.
+Other projects use Quick Mode. Explicit `--mode quick` and `--mode guided` take precedence.
+
+The command stops at the first hard failure and leaves publication to the caller.
+
+1. Scan `svg_output/*.svg` once and expand only declared components, Boolean
+   shapes, presets, Mermaid and data visuals, in that order. `--skip-expand`
+   bypasses the scan and expansion.
+2. Run `svg_quality_checker.py <project_path> --canonical-authoring --stage final --receipt json`
+   and read `validation/svg_quality_report.json`. Guided Mode checks the compiled
+   projection, page count and required assets. A missing `Needs-Manual` asset
+   blocks release. Both modes require unique consecutive page numbers starting
+   at 01. Quick Mode adds `--quick-generate` and checks active required tasks
+   in `images/image_queries.json` and `images/image_prompts.json`.
+   `Needs-Selection` and `Needs-Manual` block release even when the file exists.
+   Skipped, cancelled and replanned tasks are excluded. Warnings are advisory.
+3. Split `notes/total.md` when present. Guided §I `Speaker Notes` enabled requires
+   the file and a non-empty body per slide. Disabled suppresses stale notes.
+   Override with `--with-notes` or `--no-notes`.
+4. Validate the selected animation file. Guided §I `Custom Animations` enabled
+   requires a sidecar. Disabled keeps existing `animations.json` settings.
+   Without a sidecar or an explicit motion choice, it passes `-a none` and
+   preserves the default transition.
+   Use `--with-animations` to require it or `--no-animations` for static output.
+   Static verification still parses the JSON and checks slide advance timings.
+   Quick Mode follows the current request and available sidecars.
+   In Guided Mode the command also attempts to run `finalize_svg.py` to
+   build `svg_final/`. Missing or failed preview generation leaves `svg_final`
+   as `skipped` and still allows the native draft to use `svg_output/`.
+5. Run `svg_to_pptx.py <project_path> --draft` with the selected export flags.
+   Only Quick Mode adds `--quick-generate`.
+   Playback, timing, narration and trace options use the exporter’s argument constraints.
+   `-a`, `--animation` and `--animation-effect` are aliases. The draft is `validation/preview/draft.pptx`.
+6. Render the PDF, ODP and contact sheet when LibreOffice is available.
+   `preview_status` is `passed`, `skipped` for `--skip-preview`, or
+   `skipped_no_libreoffice` when unavailable. A rendering failure stops the run.
+7. Check the draft with this run's PDF and ODP if rendered. Write
+   `validation/preview/delivery_receipt.json`. Zero blockers allow publication
+   even with advisories.
+
+The default output is a short text summary. `--json` emits one compact object
+with the resolved `mode` (`quick` or `guided`), `svg_final` (`generated` or `skipped`),
+`status`, `failed_step`, `expanded`, `slide_count`, `checker` (passed, total, errors, warnings, p50_pt, nonzero carrier counts,
+compact `typography` percentiles and `by_category`, optional `font_notes` and
+grouped `warning_summary`), `notes` (status and pages),
+`animations`, `draft_pptx`, `postflight`, `preview_status`, `contact_sheet`, `delivery` (status,
+blockers and warnings) and `publish_command`. A failed step returns exit 1 with
+`status: failed`, the step name and a bounded `error` message.
+Read `postflight.status`, `quality_gate`, `slides`, `warning_categories` and
+`warnings` for the export checks summarized under `[POSTFLIGHT]` in text mode.
+
+`checker.typography.by_category` gives `pct_chars` and `p50_pt` for each visible
+category (`body`, `table`, `footer_source`). A readability signal adds
+`smallest_slides` and `densest_slides`. Each distinct painted font stack is
+checked once. `checker.font_notes` reports local preview substitutions or
+old-style numerals in use. These observations leave export fonts and warning
+thresholds unchanged. The JSON receipt trims optional samples to stay below
+2,400 UTF-8 bytes. If long paths or errors still exceed the budget, it sets
+`truncated` and can omit paths or the publish command. See
+`validation/svg_quality_report.json` for full metrics.
+
+When `preview_status` is `passed`, inspect the returned contact sheet once.
+Make at most one round of visual repairs and rerun `quick-verify` after changes.
+Skip visual review when rendering was skipped. Never rely on an old preview.
+Only request `--also-pdf` with a verified PDF from the same draft.
+On success (`status: passed`, exit 0), run
+`python3 scripts/svg_to_pptx.py "<project_path>" --publish-draft`. Publication
+copies the verified bytes. The `_native_charts_tables.pptx` suffix applies when
+the draft actually contains native charts or tables. No export flags need repeating.
+
+### Reconstruct a finished deck
+
+```bash
+python3 scripts/project_manager.py reconstruct-spec projects/demo --json
+python3 scripts/project_manager.py reconstruct-spec projects/demo --output-dir reports/demo
+```
+
+The command reads local files only. Quick Mode and Guided Mode share
+one archive format, with or without a planned outline. The only output is
+`analysis/design_spec.as-built.md` or `<output-dir>/design_spec.as-built.md`.
+Running it again replaces that draft. It leaves the root spec, lock, SVGs and
+validation reports untouched. The JSON receipt contains `path`, `page_count`
+and `unknown_fields`. An error produces an `error` object and a nonzero exit.
+
+The draft follows the Design Spec sections. Its planned §IX lists the finished
+`svg_output/` roster in numeric filename order. Original Outline Mode records
+how planning started when known. Each slide preserves observed text and names
+its title source. Title placeholders take precedence over speaker-note headings,
+existing outline titles, semantic IDs, short nonnumeric text near the top and
+finally the SVG filename. Font size never selects a title.
+
+The archive separates observed styles, icons, image paths, native chart and
+table markers, math, links, notes and animation settings from prior decisions.
+It reads `notes/total.md`, split notes, `animations.json` and
+`images/image_sources.json` when available. Only the matching project image
+path receives a credit. A same-named file under `sources/` has independent
+provenance. Only a final, confirmed `confirm_ui/result.json` supplies UI evidence.
+The receipt preserves `reference_doc` and `custom_requirements` as confirmation
+evidence. §VIII records local project files as existing inputs in a five-column
+table. Non-project assets require import before promotion. Observations alone
+cannot establish mandatory placements or authorize new acquisition.
+
+Resolve unknowns, verify inferred titles and asset provenance, and remove
+archive annotations. Save the cleaned `design_spec.md`, complete any requested
+`spec_review` and obtain approval before compiling. Then run the following commands.
+
+```bash
+python3 scripts/project_manager.py compile-lock <project_path>
+python3 scripts/project_manager.py validate <project_path>
+python3 scripts/project_manager.py quick-verify <project_path> --json
+```
+
+Resolve diagnostics and generate a fresh quality report. Never reuse a report
+from before the revision.
+
 ### On-demand page execution view
 
 `page-context` projects `design_spec.md` and `spec_lock.md` into one compact
 current-page view on stdout. The default command is read-only; `--pretty`
-changes JSON formatting only. Before projection it revalidates the machine lock
-and selected template-root identities; design-brief values are not treated as
-a second lock. Slide headings at H3–H6 remain readable by the projector. Normal
+changes JSON formatting only. The command checks the compiled projection,
+honors the declared page-count ceiling even during authoring, and includes
+both bare and kind-qualified installed template specs in its tracked inputs. Slide headings at H3–H6 remain readable by the projector. Normal
 generation retains the complete planning artifacts once per valid execution
 context and does not invoke this command before every page; use it only for an
 explicit diagnostic, routing check, or context-usage measurement.
@@ -131,9 +333,12 @@ explicit diagnostic, routing check, or context-usage measurement.
 Each invocation deliberately includes the bounded `global` anchor set as a
 cross-page continuity view, not a color/font allowlist. `lock_source` binds that projection to the current
 `spec_lock.md` SHA. `page_context` contains the current §IX brief, rhythm,
-resources, and conditional template/chart assignment. `reference_set` contains
-`kind`, scoped path, SHA, and `once-per-execution-context` policy for the
-project/template Design Specs and selected prototype/chart SVGs. The project
+resources, and conditional template or visualization assignment. In
+`reference_set`, file entries carry `kind`, scoped path, SHA, and
+`once-per-execution-context` policy for Design Specs, prototype SVGs and
+selected Chart/Table SVGs. A `visualization-generator` entry carries its
+canonical reference and generator metadata without a file path or SHA.
+Retired Structure keys appear only as page-local legacy intent. The project
 Design Spec additionally carries
 `same_context_edit_policy: targeted-readback-and-rebind`: when the current main
 agent makes a bounded repair in a valid uncompacted context that preserves
@@ -145,8 +350,8 @@ The deprecated `--bundle` flag remains accepted as a compatibility no-op. It
 never appends a Design Spec, prototype SVG, chart SVG, manifest, or text-slot
 sidecar to stdout.
 
-The projection keeps project-specific forbidden rules; universal SVG and icon
-rules remain in the always-loaded execution core. Image rows are selected from
+The projection keeps project-specific forbidden rules. See
+[`executor-base.md`](../../references/executor-base.md) for SVG and icon references. Image rows are selected from
 the current §IX brief, explicit §VIII page assignments, and mirror prototype
 references. When those sources assign images elsewhere but not to the current
 page, the view excludes those assigned images. Any still-unassigned legacy
@@ -186,7 +391,9 @@ python3 scripts/project_manager.py validate projects/my_presentation_20251116
 python3 scripts/project_manager.py info projects/my_presentation_20251116
 python3 scripts/project_manager.py init my_widescreen --format ppt169
 python3 scripts/project_manager.py scaffold-spec projects/my_widescreen_ppt169_20251116  # optional
-python3 scripts/project_manager.py scaffold-lock projects/my_widescreen_ppt169_20251116  # optional
+# Complete design_spec.md and any requested review first.
+python3 scripts/project_manager.py compile-lock projects/my_widescreen_ppt169_20251116
+python3 scripts/project_manager.py validate projects/my_widescreen_ppt169_20251116
 python3 scripts/project_manager.py page-context projects/my_widescreen_ppt169_20251116 P07 --record-usage
 python3 scripts/project_manager.py page-context-report projects/my_widescreen_ppt169_20251116
 ```
@@ -322,6 +529,6 @@ Show standardized fixes for common project errors.
 
 ```bash
 python3 scripts/error_helper.py
-python3 scripts/error_helper.py missing_readme
-python3 scripts/error_helper.py missing_readme project_path=my_project
+python3 scripts/error_helper.py missing_svg_output
+python3 scripts/error_helper.py invalid_svg_naming file_name=cover.svg
 ```

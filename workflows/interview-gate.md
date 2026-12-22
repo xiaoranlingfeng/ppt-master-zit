@@ -14,11 +14,11 @@ description: 逐项决策门禁（grill-me 式）—— 演示文稿的每一项
 
 | 条件 | 行为 |
 |---|---|
-| 用户明说「grill me」「逐项确认」「别替我决定」「我要自己定大纲/页数/每页内容/动画」 | 必须走本门禁 |
-| Generate PPTX 路由、非 Image-to-PPTX、非 Quick | 默认走本门禁（这是本机默认行为） |
-| 用户明说「Quick」「直接生成」「别问了」 | 跳过本门禁，按 `quick-generate.md` 执行 |
+| 用户明说「grill me」「逐项确认」「别替我决定」「我要自己定大纲/页数/每页内容/动画」 | 必须走本门禁（自动进入 Guided Mode） |
+| Generate PPTX 走 **Guided Mode**（显式规划、确认面板、模板交互选择等） | 走本门禁 |
+| 普通 Generate PPTX 请求（未触发 Guided Mode / 未要求逐项确认） | 走 v8.0.1 默认 **Quick Mode**（`profiles/quick-generate.md`），跳过本门禁；若走本地 ComfyUI 配图，仍按 `references/image-generator.md §4.5` 每套 deck 确认一次本地模型 |
 | Image to PPTX / Beautify 的 Quick 路径 | 不适用（源事实或源页序已冻结） |
-| Edit Native PPTX | 只在 §3 的 D6 处适用 |
+| Edit Native PPTX | 只在 §2 的 D4/D7/D8 处适用 |
 
 **硬规则 — 一次一问**：每个问题都必须通过提问工具以多选题呈现（用户总可自填），不要用普通文本抛问题；问完一项得到答复后，用一句确认，再问下一项。
 

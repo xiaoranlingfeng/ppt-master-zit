@@ -8,8 +8,9 @@ from __future__ import annotations
 import math
 import re
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 from xml.etree import ElementTree as ET
 
 from .context import AffineMatrix
@@ -693,6 +694,7 @@ def normalize_path_commands(commands: list[PathCommand]) -> list[PathCommand]:
     """
     result: list[PathCommand] = []
     cx, cy = 0.0, 0.0
+    start_x, start_y = cx, cy
     last_cp_x, last_cp_y = 0.0, 0.0
     last_cmd = ''
 
@@ -701,6 +703,7 @@ def normalize_path_commands(commands: list[PathCommand]) -> list[PathCommand]:
 
         if cmd.cmd == 'M':
             cx, cy = a[0], a[1]
+            start_x, start_y = cx, cy
             last_cp_x, last_cp_y = cx, cy
             result.append(cmd)
         elif cmd.cmd == 'L':
@@ -742,8 +745,10 @@ def normalize_path_commands(commands: list[PathCommand]) -> list[PathCommand]:
                 result.append(bc)
             cx, cy = a[5], a[6]
             last_cp_x, last_cp_y = cx, cy
-        elif cmd.cmd == 'Z':
-            result.append(cmd)
+        elif cmd.cmd in ('Z', 'z'):
+            cx, cy = start_x, start_y
+            last_cp_x, last_cp_y = cx, cy
+            result.append(PathCommand('Z', []))
         else:
             result.append(cmd)
 
@@ -779,6 +784,164 @@ def transform_path_commands(
         else:
             transformed.append(command)
     return transformed
+
+
+def path_commands_to_pathops(commands: Sequence[PathCommand], pathops: Any) -> Any:
+    """Build a winding path from normalized absolute commands."""
+    path = pathops.Path(fillType=pathops.FillType.WINDING)
+    for command in commands:
+        if command.cmd == 'M':
+            path.moveTo(*command.args)
+        elif command.cmd == 'L':
+            path.lineTo(*command.args)
+        elif command.cmd == 'C':
+            path.cubicTo(*command.args)
+        elif command.cmd == 'Z':
+            path.close()
+        else:
+            raise ValueError(f'Unexpected normalized path command: {command.cmd}')
+    return path
+
+
+def clip_contour_bounds(
+    commands: Sequence[PathCommand],
+    *,
+    label: str,
+    min_area: float,
+    frame_extent: tuple[float, float] | None = None,
+) -> tuple[float, float, float, float]:
+    """Require a single filled contour and bound the actual curves and their fill."""
+    return resolve_clip_contour(
+        commands, label=label, min_area=min_area, frame_extent=frame_extent,
+    )[1]
+
+
+def _intersection_commands(path: Any, pathops: Any) -> list[PathCommand]:
+    """Keep the curve segments Skia split at the image edges."""
+    verbs = pathops.PathVerb
+    names = {verbs.MOVE: 'M', verbs.LINE: 'L', verbs.CUBIC: 'C', verbs.CLOSE: 'Z'}
+    commands = []
+    for verb, points in path:
+        if verb == verbs.QUAD:
+            args = _quad_to_cubic(*points[0], *commands[-1].args[-2:], *points[1])
+            commands.append(PathCommand('C', args))
+        else:
+            commands.append(PathCommand(names[verb], [v for point in points for v in point]))
+    return commands
+
+
+def _cubic_extrema(p0: float, p1: float, p2: float, p3: float) -> Iterator[float]:
+    """Evaluate interior extrema on one axis, including cubics reduced from quadratics."""
+    # B'(t) / 3 = a*t*t + 2*b*t + c. Use the larger numerator to avoid cancellation.
+    a = p3 - p0 + 3 * (p1 - p2)
+    b = p0 - 2 * p1 + p2
+    c = p1 - p0
+    if not a:
+        if not b:
+            return
+        roots = (-c / (2 * b),)
+    else:
+        discriminant = b * b - a * c
+        if discriminant <= 0:
+            return
+        q = -b - math.copysign(math.sqrt(discriminant), b)
+        roots = (q / a, c / q)
+    for t in roots:
+        if 0 < t < 1:
+            u = 1 - t
+            yield u**3 * p0 + 3 * u * t * (u * p1 + t * p2) + t**3 * p3
+
+
+def _clip_curve_bounds(commands: Sequence[PathCommand]) -> tuple[float, float, float, float]:
+    """Retain EMU precision where Skia's single-precision bounds can round to the next unit."""
+    def axis_values(axis: int) -> Iterator[float]:
+        current = 0.0
+        for command in commands:
+            if command.cmd == 'Z':
+                continue
+            if command.cmd == 'C':
+                yield from _cubic_extrema(current, *command.args[axis::2])
+            current = command.args[axis - 2]
+            yield current
+
+    xs, ys = list(axis_values(0)), list(axis_values(1))
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def resolve_clip_contour(
+    commands: Sequence[PathCommand],
+    *,
+    label: str,
+    min_area: float,
+    frame_extent: tuple[float, float] | None = None,
+) -> tuple[Sequence[PathCommand], tuple[float, float, float, float]]:
+    """Return the visible contour and its tight bounds in the same coordinate space."""
+    try:
+        import pathops
+    except ImportError as exc:
+        raise ValueError(
+            f'{label}: skia-pathops is required to verify clip topology and curve bounds'
+        ) from exc
+    try:
+        path = path_commands_to_pathops(commands, pathops)
+        simplified = pathops.simplify(path)
+    except pathops.PathOpsError as exc:
+        raise ValueError(f'{label}: clip path simplification failed: {exc}') from exc
+    count = sum(verb == pathops.PathVerb.MOVE for verb, _ in simplified)
+    if not count or not math.isfinite(simplified.area) or abs(simplified.area) <= min_area:
+        raise ValueError(f'{label} contour has zero area')
+    if count != 1:
+        raise ValueError(
+            f'{label} simplified fill topology has {count} contours '
+            '(holes or self-intersecting splits are unsupported in DrawingML image clipPath)'
+        )
+    sx0, sy0, sx1, sy1 = simplified.bounds
+    if frame_extent is None:
+        x0, y0, x1, y1 = path.bounds
+        return commands, (min(x0, sx0), min(y0, sy0), max(x1, sx1), max(y1, sy1))
+
+    frame_w, frame_h = frame_extent
+    bounds = _clip_curve_bounds(commands)
+    if bounds[0] >= 0 and bounds[1] >= 0 and bounds[2] <= frame_w and bounds[3] <= frame_h:
+        return commands, bounds
+    disjoint_msg = (
+        f'{label} does not intersect the target image frame '
+        '(check clipPathUnits or align coordinates to <image> x/y/width/height)'
+    )
+    if sx1 <= 0.0 or sy1 <= 0.0 or sx0 >= frame_w or sy0 >= frame_h:
+        raise ValueError(disjoint_msg)
+    frame_path = pathops.Path()
+    frame_path.moveTo(0.0, 0.0)
+    frame_path.lineTo(frame_w, 0.0)
+    frame_path.lineTo(frame_w, frame_h)
+    frame_path.lineTo(0.0, frame_h)
+    frame_path.close()
+    try:
+        visible = pathops.op(simplified, frame_path, pathops.PathOp.INTERSECTION)
+    except pathops.PathOpsError as exc:
+        raise ValueError(f'{label}: clip frame intersection failed: {exc}') from exc
+    if not visible or not math.isfinite(visible.area) or abs(visible.area) <= min_area:
+        raise ValueError(disjoint_msg)
+    clipped = _intersection_commands(visible, pathops)
+    return clipped, _clip_curve_bounds(clipped)
+
+
+def quantize_clip_commands(
+    commands: Sequence[PathCommand],
+    origin: tuple[float, float],
+    *,
+    object_bbox_emu: tuple[int, int] | None = None,
+) -> list[PathCommand]:
+    """Map the clip to the same integer coordinates written into a picture path."""
+    def quantize(value: float, axis: int) -> int:
+        if object_bbox_emu is not None:
+            return int(value * object_bbox_emu[axis])
+        return px_to_emu(value - origin[axis])
+
+    return [
+        PathCommand(cmd.cmd, [quantize(value, i % 2) for i, value in enumerate(cmd.args)])
+        for cmd in commands
+    ]
 
 
 def path_commands_to_drawingml(

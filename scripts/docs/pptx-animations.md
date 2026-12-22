@@ -59,8 +59,8 @@ The same effective input produces the same `random` choices. When enabled,
 `--conversion-trace` records each resolved row and effect, so a generated deck
 can be audited without replaying the resolver.
 
-`animation_config.py scaffold` is neutral: object defaults are `none`, and
-empty `{}` group placeholders inherit no motion until populated.
+`animation_config.py scaffold` defaults to neutral `{}` rows and object effect `none`.
+For staggered entries see [`--auto-plan`](./svg-pipeline.md#animation-candidates).
 
 Bundled sound discovery/materialization is a workflow concern, not part of the
 animation core. After the SVG and object-motion solution are complete,
@@ -191,18 +191,15 @@ the direct routes fingerprint and preserve it instead of blocking those decks.
 New generated output never writes it, and generated-package validation remains
 strict.
 
-`entrance_appear` is the visibility-flip exception: its `p:set` behavior is
-always 1ms. The configured positive duration remains the row's scheduling span
-used when computing the next `after-previous` offset; read-back verifies the
-1ms behavior and the resulting timeline offset separately. The compatibility
-inputs `appear` and `cut` normalize to this canonical preset.
+For non-scalable presets with a finite `defaultDurationMs`, scheduling,
+narration sync and read-back use that span before repeats and auto-reverse.
+`entrance_appear` (also `appear` and `cut`) therefore takes 1 ms even when
+the requested duration is 0.4 s. An explicit `repeat_duration` sets the
+total playback span.
 
-Other native presets with a
-finite duration scale every finite behavior duration and start delay
-proportionally, preserving multi-step timing such as bounce and teeter.
-PowerPoint-authored instantaneous emphasis presets keep their `indefinite`
-behavior duration; their configured duration remains the scheduling span for
-the next `after-previous` row.
+Scalable presets proportionally scale finite behavior durations and delays.
+Instantaneous emphasis with an `indefinite` behavior has no finite preset
+span and keeps the requested duration for scheduling.
 
 ---
 
@@ -291,13 +288,13 @@ animation-to-video contract.
 | `defaults.animation` / `slides.<slide>.animation` | Deck-wide or slide-specific default object-animation behavior |
 | `animation.effect` | Default object effect: one canonical key, `auto`, `mixed`, `random`, or `none` |
 | `animation.duration` / `animation.trigger` | Default schedule duration and Start mode (`after-previous`, `with-previous`, `on-click`) |
-| `animation.stagger` | Default `delay` for an `after-previous` row with an earlier main-sequence row; finite non-negative seconds, default `0.5`. An explicit row `delay`, including `0`, replaces it. It does not affect the first main-sequence row, `with-previous`, `on-click`, or shape-triggered rows |
+| `animation.stagger` | Default `delay` for an `after-previous` row with an earlier main-sequence row; finite non-negative seconds, default `0.2`. An explicit row `delay`, including `0`, replaces it. It does not affect the first main-sequence row, `with-previous`, `on-click`, or shape-triggered rows |
 | `groups.<id>.effects[]` | Non-empty ordered array for a multi-duty lifecycle; every row names `effect`; cannot coexist with legacy single-effect fields in the same group |
 | `groups.<id>.effect` | Backward-compatible single-row form; old short names are read-only compatibility inputs |
 | `effects[].trigger` / legacy `trigger` | Row-specific Start mode; omitted values inherit `animation.trigger` |
 | `order` | Page-wide order for ordinary rows; ties keep SVG group order, then `effects[]` index; an unlisted animated group inherits the order of the nearest listed group above it in SVG order (0 before the first); `trigger_shape` rows keep relative order in separate interactive sequences; SVG layer order never changes |
 | `delay` | Row-specific finite non-negative seconds after the beat start or shape trigger. Omission means `0` except where `animation.stagger` applies; omitted `with-previous` and explicit `0` are identical. Main-sequence beat and click-group timing are defined below |
-| `duration` | Per-row schedule duration; scalable native trees keep internal ratios, while `entrance_appear` and instantaneous presets keep their authored duration and use the value for `after-previous` spacing |
+| `duration` | Requested seconds per play. Finite non-scalable presets use their authored span for both playback and scheduling |
 | `effect_options` | Effect-specific parameters (`direction`, `amount`, `color`, `font_name`, `relative`, `size`) limited to what the selected effect supports (`pptx_animations.py --describe <effect>`; `direction` is the way the motion travels — PowerPoint names the origin edge, so `right` is its "From Left"); requires an explicit canonical `effect` in the same block or row; `font_name` is one target-installed face |
 | `trigger_shape` | Different top-level group id for native **On Click of**; row-only, not inherited; implies `on-click` and accepts an explicit row `trigger` only when it is also `on-click` |
 | `repeat_count` / `repeat_duration` | Repeat count or total repeat span; mutually exclusive |

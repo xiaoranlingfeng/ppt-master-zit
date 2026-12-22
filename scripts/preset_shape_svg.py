@@ -2,15 +2,16 @@
 """
 PPT Master - Preset Shape SVG Fragment Tool
 
-Browse and inspect DrawingML presets, or print compact canonical native-preset
-SVG groups to stdout for manual insertion into a hand-authored page or
-template.
+Browse and inspect DrawingML presets, print compact canonical native-preset
+SVG groups to stdout, or expand inline ``data-pptx-preset`` shorthands in place
+into canonical authored presets and ``<clipPath>`` fragments.
 
 Usage:
     python3 scripts/preset_shape_svg.py list [--grouped] [--search QUERY]
     python3 scripts/preset_shape_svg.py describe PRESET [--compact]
     python3 scripts/preset_shape_svg.py render PRESET --id ID --frame X Y W H
     python3 scripts/preset_shape_svg.py render-batch --input FILE_OR_DASH
+    python3 scripts/preset_shape_svg.py expand PATH [PATH ...] [--dry-run] [--json]
 
 Examples:
     python3 scripts/preset_shape_svg.py list --search arrow
@@ -18,6 +19,7 @@ Examples:
     python3 scripts/preset_shape_svg.py render rightArrow --id next-step \
         --frame 160 210 320 112 --fill "#2563EB" --stroke none
     python3 scripts/preset_shape_svg.py render-batch --input shapes.json
+    python3 scripts/preset_shape_svg.py expand projects/my_deck
 
 Dependencies:
     None (only uses standard library and local PPT Master modules)
@@ -29,56 +31,104 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Sequence
+from typing import Mapping, Sequence
 
 from console_encoding import configure_utf8_stdio, read_utf8_stdin
-from pptx_shapes import CONNECTOR_PRESET_TYPES, FormulaEvaluationError, get_preset_registry
+from pptx_shapes import CONNECTOR_PRESET_TYPES, get_preset_registry
 from pptx_shapes.semantics import get_preset_shape_semantics
-from pptx_to_svg.preset_authoring import render_preset_shape_fragment
+from pptx_to_svg.preset_authoring import (
+    authored_preset_layout,
+    normalize_preset_adjustments,
+    render_preset_clip_path_fragment,
+    render_preset_shape_fragment,
+)
+from pptx_to_svg.preset_shorthand import (
+    expand_preset_shorthands_in_file,
+    resolve_expand_targets,
+)
+from svg_to_pptx.drawingml.utils import parse_shape_spec_json
 
 
 configure_utf8_stdio()
 
 
+_STYLE_FIELDS = (
+    "fill",
+    "fill_opacity",
+    "stroke",
+    "stroke_dasharray",
+    "stroke_width",
+    "stroke_opacity",
+    "stroke_linecap",
+    "stroke_linejoin",
+    "stroke_miterlimit",
+    "marker_start",
+    "marker_end",
+)
 _BATCH_ITEM_FIELDS = frozenset({
     "preset",
     "id",
     "frame",
     "object_kind",
+    "start_target",
+    "end_target",
     "name",
-    "fill",
-    "fill_opacity",
-    "stroke",
-    "stroke_width",
-    "stroke_opacity",
-    "stroke_linecap",
-    "stroke_linejoin",
+    *_STYLE_FIELDS,
     "filter_id",
+    "rotate",
+    "as_clip_path",
     "adjustments",
     "adjust",
 })
 
 
-def _batch_adjustments(item: dict[str, object], label: str) -> dict[str, str]:
+def _batch_adjustments(
+    item: dict[str, object],
+    label: str,
+) -> dict[str, str | int | float]:
     """Accept ``adjustments`` as an object or, like ``render --adjust``, NAME=FORMULA strings."""
     raw = item.get("adjustments", item.get("adjust", {}))
     if isinstance(raw, dict):
-        return {str(name): str(formula) for name, formula in raw.items()}
+        result: dict[str, str | int | float] = {}
+        for name, formula in raw.items():
+            if isinstance(formula, bool) or not isinstance(formula, (str, int, float)):
+                raise ValueError(
+                    f"{label}.adjustments[{name!r}] must be a formula string or number"
+                )
+            result[str(name)] = formula
+        return result
     if isinstance(raw, str):
         raw = [raw]
     if isinstance(raw, list) and all(isinstance(value, str) for value in raw):
         return _parse_adjustments(raw)
     raise ValueError(
         f"{label}.adjustments must be a JSON object keyed by guide name "
-        '({"adj": "val 32000"}) or a list of NAME=FORMULA strings'
+        '({"adj": "val 32000"} or {"adj": "32%"}) or a list of NAME=FORMULA strings'
     )
+
+
+def _format_human_adjustment(formula: str, *, is_angle: bool) -> str | None:
+    """Format a default ``val <int>`` formula in human-friendly deg or % units."""
+    parts = formula.split()
+    if len(parts) != 2 or parts[0] != "val":
+        return None
+    try:
+        raw_val = int(parts[1])
+    except ValueError:
+        return None
+    divisor, suffix = (60000.0, "deg") if is_angle else (1000.0, "%")
+    scaled = raw_val / divisor
+    rounded = round(scaled, 3)
+    if rounded == int(rounded):
+        return f"{int(rounded)}{suffix}"
+    return f"{rounded:.3f}".rstrip("0").rstrip(".") + suffix
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Print one compact canonical DrawingML preset SVG group. "
-            "This tool never writes SVG files or page layouts."
+            "Inspect DrawingML presets, print compact canonical preset SVG "
+            "fragments, or expand inline data-pptx-preset shorthands in place."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -122,10 +172,12 @@ def build_parser() -> argparse.ArgumentParser:
         nargs=4,
         type=float,
         metavar=("X", "Y", "W", "H"),
-        help=(
-            "Also evaluate the text rectangle for this page frame and print it "
-            "as text_rectangle_px (page coordinates, same as render --frame)."
-        ),
+        help="Evaluate DrawingML text layout bounds and connection sites in the frame's parent coordinates.",
+    )
+    describe_parser.add_argument(
+        "--rotate",
+        type=float,
+        help="Rotate clockwise around the --frame center in degrees. Text bounds stay axis-aligned.",
     )
     describe_parser.add_argument(
         "--adjust",
@@ -167,7 +219,7 @@ def build_parser() -> argparse.ArgumentParser:
     render_parser.add_argument(
         "--fill",
         default="none",
-        help="Solid SVG fill, or none.",
+        help="Solid six-digit HEX fill, local url(#id) gradient/pattern reference, or none.",
     )
     render_parser.add_argument(
         "--fill-opacity",
@@ -177,7 +229,11 @@ def build_parser() -> argparse.ArgumentParser:
     render_parser.add_argument(
         "--stroke",
         default="none",
-        help="Solid SVG stroke, or none.",
+        help="Solid six-digit HEX stroke, local url(#id) gradient reference, or none.",
+    )
+    render_parser.add_argument(
+        "--stroke-dasharray",
+        help="Optional SVG dash pattern such as '6,4' or '8 4'.",
     )
     render_parser.add_argument(
         "--stroke-width",
@@ -198,10 +254,44 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("miter", "round", "bevel"),
     )
     render_parser.add_argument(
+        "--stroke-miterlimit",
+        help="Unitless SVG miter limit for a stroked preset.",
+    )
+    for end in ("start", "end"):
+        render_parser.add_argument(
+            f"--{end}-target", metavar="ID:IDX",
+            help=f"Attach the connector {end} to a same-page SVG shape and zero-based site.",
+        )
+        render_parser.add_argument(
+            f"--marker-{end}",
+            help=(
+                f"Local marker id or url(#id) at the {end} of an unfilled, "
+                "open stroke. Define the marker in the page's <defs>."
+            ),
+        )
+    render_parser.add_argument(
         "--filter-id",
         help=(
             "Optional local SVG filter id for one registered native shadow or "
             "glow; the complete page must define it in direct <defs>."
+        ),
+    )
+    render_parser.add_argument(
+        "--rotate",
+        type=float,
+        help=(
+            "Optional clockwise rotation in degrees around the frame center "
+            "(emits transform='rotate(deg cx cy)' on the preset <g>, or bakes "
+            "rotation into the path when --as-clip-path is set)."
+        ),
+    )
+    render_parser.add_argument(
+        "--as-clip-path",
+        action="store_true",
+        help=(
+            "Emit a <defs>-ready <clipPath id=...><path d=.../></clipPath> "
+            "for <image clip-path='url(#id)' preserveAspectRatio='xMidYMid slice'/> "
+            "instead of a painted shape group. Single-contour closed presets only."
         ),
     )
     render_parser.add_argument(
@@ -210,8 +300,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="NAME=FORMULA",
         help=(
-            "DrawingML adjustment formula; repeat for multiple guides, "
-            "for example --adjust 'adj1=val 50000'."
+            "DrawingML adjustment formula or human unit; repeat for multiple "
+            "guides, e.g. --adjust 'adj1=270deg' or --adjust 'adj3=25%%' or "
+            "--adjust 'adj1=val 50000'."
         ),
     )
 
@@ -229,6 +320,31 @@ def build_parser() -> argparse.ArgumentParser:
             "{\"adj\": \"val 42000\"}; the command prints no fragments "
             "when any item is invalid."
         ),
+    )
+
+    expand_parser = subparsers.add_parser(
+        "expand",
+        help="Expand inline data-pptx-preset shorthands in SVG files in place.",
+    )
+    expand_parser.add_argument(
+        "paths",
+        nargs="+",
+        metavar="PATH",
+        help=(
+            "Project directory (resolves svg_output/*.svg), SVG directory, "
+            "or one or more .svg file paths."
+        ),
+    )
+    expand_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate and count expandable shorthands without modifying files.",
+    )
+    expand_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Report newly expanded items with parent-local axis-aligned DrawingML text bounds "
+             "after center rotation (text_rect_px or null) and rotated text_corners_px.",
     )
     return parser
 
@@ -262,10 +378,50 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Unknown DrawingML preset: {args.preset!r}", file=sys.stderr)
             return 1
         definition = registry.get(args.preset)
-        adjustments = [
-            {"name": guide.name, "formula": guide.formula}
-            for guide in definition.adjustments
-        ]
+        if args.rotate is not None and args.frame is None:
+            print("Error: --rotate requires --frame X Y W H", file=sys.stderr)
+            return 1
+        layout = evaluated = None
+        try:
+            normalized_adjust = normalize_preset_adjustments(
+                _parse_adjustments(args.adjust)
+            )
+            if args.frame is not None:
+                layout = authored_preset_layout(
+                    args.preset, tuple(args.frame), adjustments=normalized_adjust, rotate=args.rotate,
+                )
+                evaluated = layout.geometry
+            elif normalized_adjust:
+                evaluated = registry.evaluate(args.preset, 100000, 100000, adjustments=normalized_adjust)
+        except (OverflowError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        angle_refs = {
+            handle.angle_reference
+            for handle in definition.handles
+            if handle.angle_reference
+        }
+        adjustments = []
+        for guide in definition.adjustments:
+            is_angle = guide.name in angle_refs
+            entry: dict[str, object] = {
+                "name": guide.name,
+                "formula": normalized_adjust.get(guide.name, guide.formula),
+                "default_formula": guide.formula,
+                "unit_hint": (
+                    "angle (deg or 60000/deg)"
+                    if is_angle
+                    else "ratio (% or 100000=100%)"
+                ),
+            }
+            default_human = _format_human_adjustment(
+                guide.formula, is_angle=is_angle
+            )
+            if default_human is not None:
+                entry["default_human"] = default_human
+            if evaluated is not None and guide.name in evaluated.adjustments:
+                entry["evaluated_value"] = evaluated.adjustments[guide.name]
+            adjustments.append(entry)
         connector_preset = definition.name in CONNECTOR_PRESET_TYPES
         path_count = len(definition.paths)
         connection_site_count = len(definition.connections)
@@ -281,26 +437,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             }
         )
         text_rectangle_px = None
-        if args.frame is not None and has_text_rectangle:
-            frame_x, frame_y, frame_w, frame_h = args.frame
-            try:
-                evaluated = registry.evaluate(
-                    args.preset,
-                    frame_w,
-                    frame_h,
-                    adjustments=_parse_adjustments(args.adjust),
-                )
-            except (ValueError, FormulaEvaluationError) as exc:
-                print(f"Error: {exc}", file=sys.stderr)
-                return 1
-            rect = evaluated.text_rectangle
-            if rect is not None:
-                text_rectangle_px = {
-                    "x": round(frame_x + rect.left, 2),
-                    "y": round(frame_y + rect.top, 2),
-                    "width": round(rect.right - rect.left, 2),
-                    "height": round(rect.bottom - rect.top, 2),
-                }
+        if layout and layout.text_rect_px:
+            text_rectangle_px = dict(zip(("x", "y", "width", "height"), layout.text_rect_px))
         semantics = get_preset_shape_semantics().describe(args.preset)
         full_payload = {
             "preset": definition.name,
@@ -333,6 +471,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.compact
             else full_payload
         )
+        if layout:
+            payload["connection_sites_px"] = [
+                {"idx": i, "x": round(x, 2), "y": round(y, 2)}
+                for i, (x, y) in enumerate(layout.connection_sites_px)
+            ]
+            if layout.transform:
+                payload["transform"] = layout.transform
+                payload["text_corners_px"] = layout.text_corners_px or None
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
@@ -346,24 +492,63 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("\n".join(fragments))
         return 0
 
+    if args.command == "expand":
+        return _run_expand(args.paths, dry_run=args.dry_run, as_json=args.json)
+
     try:
         adjustments = _parse_adjustments(args.adjust)
-        style = _style_from_args(args)
-        fragment = render_preset_shape_fragment(
-            args.preset,
-            tuple(args.frame),
-            adjustments=adjustments,
-            object_kind=args.object_kind,
-            element_id=args.element_id,
-            name=args.name,
-            style=style,
-            filter_id=args.filter_id,
-        )
-    except ValueError as exc:
+        if args.as_clip_path:
+            _validate_clip_path_disallowed_options(vars(args))
+            fragment = render_preset_clip_path_fragment(
+                args.preset,
+                tuple(args.frame),
+                adjustments=adjustments,
+                element_id=args.element_id,
+                rotate=args.rotate,
+            )
+        else:
+            style = _style_from_values(vars(args))
+            fragment = render_preset_shape_fragment(
+                args.preset,
+                tuple(args.frame),
+                adjustments=adjustments,
+                object_kind=args.object_kind,
+                start_target=_parse_target(args.start_target),
+                end_target=_parse_target(args.end_target),
+                element_id=args.element_id,
+                name=args.name,
+                style=style,
+                filter_id=args.filter_id,
+                rotate=args.rotate,
+            )
+    except (OverflowError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     print(fragment)
     return 0
+
+
+def _parse_target(value: object) -> tuple[str, int] | None:
+    if value is None:
+        return None
+    target, _, site = str(value).rpartition(":")
+    if not target or not site.isascii() or not site.isdecimal():
+        raise ValueError(f"Invalid connector target {value!r}, expected ID:IDX")
+    return target, int(site)
+
+
+def _validate_clip_path_disallowed_options(item: Mapping[str, object]) -> None:
+    if item.get("object_kind", "shape") != "shape":
+        raise ValueError("--as-clip-path cannot be combined with connector object_kind")
+    disallowed = [
+        key for key in (*_STYLE_FIELDS, "filter_id", "name", "start_target", "end_target")
+        if key in item and item[key] != ("none" if key in {"fill", "stroke"} else None)
+    ]
+    if disallowed:
+        raise ValueError(
+            "--as-clip-path emits geometry only and cannot be combined with: "
+            + ", ".join(disallowed)
+        )
 
 
 def _parse_adjustments(values: Sequence[str]) -> dict[str, str]:
@@ -382,48 +567,25 @@ def _parse_adjustments(values: Sequence[str]) -> dict[str, str]:
     return adjustments
 
 
-def _style_from_args(args: argparse.Namespace) -> dict[str, str]:
-    return _style_from_values(
-        fill=args.fill,
-        fill_opacity=args.fill_opacity,
-        stroke=args.stroke,
-        stroke_width=args.stroke_width,
-        stroke_opacity=args.stroke_opacity,
-        stroke_linecap=args.stroke_linecap,
-        stroke_linejoin=args.stroke_linejoin,
-    )
-
-
-def _style_from_values(
-    *,
-    fill: object = "none",
-    fill_opacity: object | None = None,
-    stroke: object = "none",
-    stroke_width: object | None = None,
-    stroke_opacity: object | None = None,
-    stroke_linecap: object | None = None,
-    stroke_linejoin: object | None = None,
-) -> dict[str, str]:
-    fill_text = str(fill)
-    stroke_text = str(stroke)
-    style = {
-        "fill": fill_text,
-        "stroke": stroke_text,
-    }
-    if fill_opacity is not None:
-        style["fill-opacity"] = str(fill_opacity)
-    if stroke_text != "none":
-        style["stroke-width"] = str(
-            1.0 if stroke_width is None else stroke_width
-        )
-    elif stroke_width is not None:
-        raise ValueError("--stroke-width requires a non-none --stroke")
-    if stroke_opacity is not None:
-        style["stroke-opacity"] = str(stroke_opacity)
-    if stroke_linecap is not None:
-        style["stroke-linecap"] = str(stroke_linecap)
-    if stroke_linejoin is not None:
-        style["stroke-linejoin"] = str(stroke_linejoin)
+def _style_from_values(item: Mapping[str, object]) -> dict[str, str]:
+    """Map CLI and batch fields to the same preset style contract."""
+    style = {"fill": "none", "stroke": "none"}
+    for key in _STYLE_FIELDS:
+        if key not in item:
+            continue
+        value = item[key]
+        if value is None and key not in {"fill", "stroke"}:
+            continue
+        if key in {"marker_start", "marker_end"}:
+            if not isinstance(value, str):
+                raise ValueError(f"{key} requires a local marker id or url(#id)")
+            if not value.startswith("url("):
+                value = f"url(#{value})"
+        style[key.replace("_", "-")] = str(value)
+    if style["stroke"] == "none":
+        for name in ("stroke-width", "stroke-miterlimit", "marker-start", "marker-end"):
+            if name in style:
+                raise ValueError(f"--{name} requires a non-none --stroke")
     return style
 
 
@@ -438,7 +600,7 @@ def _read_batch_items(input_path: str) -> list[object]:
     except (OSError, UnicodeDecodeError) as exc:
         raise ValueError(f"Cannot read batch input {input_path!r}: {exc}") from exc
     try:
-        payload = json.loads(raw)
+        payload = parse_shape_spec_json(raw)
     except json.JSONDecodeError as exc:
         raise ValueError(
             f"Invalid batch JSON at line {exc.lineno}, column {exc.colno}: {exc.msg}"
@@ -479,38 +641,115 @@ def _render_batch_items(items: Sequence[object]) -> list[str]:
             raise ValueError(f"{label}.frame must be a four-number JSON array")
         adjustments = _batch_adjustments(raw_item, label)
 
+        as_clip_path = raw_item.get("as_clip_path", False)
+        if not isinstance(as_clip_path, bool):
+            raise ValueError(f"{label}.as_clip_path must be a boolean")
         try:
-            style = _style_from_values(
-                fill=raw_item.get("fill", "none"),
-                fill_opacity=raw_item.get("fill_opacity"),
-                stroke=raw_item.get("stroke", "none"),
-                stroke_width=raw_item.get("stroke_width"),
-                stroke_opacity=raw_item.get("stroke_opacity"),
-                stroke_linecap=raw_item.get("stroke_linecap"),
-                stroke_linejoin=raw_item.get("stroke_linejoin"),
-            )
-            fragment = render_preset_shape_fragment(
-                str(raw_item["preset"]),
-                tuple(frame),
-                adjustments=adjustments,
-                object_kind=str(raw_item.get("object_kind", "shape")),
-                element_id=element_id,
-                name=(
-                    str(raw_item["name"])
-                    if raw_item.get("name") is not None
-                    else None
-                ),
-                style=style,
-                filter_id=(
-                    str(raw_item["filter_id"])
-                    if raw_item.get("filter_id") is not None
-                    else None
-                ),
-            )
-        except (TypeError, ValueError) as exc:
+            if as_clip_path:
+                _validate_clip_path_disallowed_options(raw_item)
+                fragment = render_preset_clip_path_fragment(
+                    str(raw_item["preset"]),
+                    tuple(frame),
+                    adjustments=adjustments,
+                    element_id=element_id,
+                    rotate=raw_item.get("rotate"),
+                )
+            else:
+                style = _style_from_values(raw_item)
+                fragment = render_preset_shape_fragment(
+                    str(raw_item["preset"]),
+                    tuple(frame),
+                    adjustments=adjustments,
+                    object_kind=str(raw_item.get("object_kind", "shape")),
+                    start_target=_parse_target(raw_item.get("start_target")),
+                    end_target=_parse_target(raw_item.get("end_target")),
+                    element_id=element_id,
+                    name=(
+                        str(raw_item["name"])
+                        if raw_item.get("name") is not None
+                        else None
+                    ),
+                    style=style,
+                    filter_id=(
+                        str(raw_item["filter_id"])
+                        if raw_item.get("filter_id") is not None
+                        else None
+                    ),
+                    rotate=raw_item.get("rotate"),
+                )
+        except (OverflowError, TypeError, ValueError) as exc:
             raise ValueError(f"{label}: {exc}") from exc
         fragments.append(fragment)
     return fragments
+
+
+def _run_expand(
+    raw_paths: Sequence[str],
+    *,
+    dry_run: bool,
+    as_json: bool,
+) -> int:
+    try:
+        targets = resolve_expand_targets(list(raw_paths))
+    except (OSError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    total_shapes = 0
+    total_clips = 0
+    changed_files = 0
+    per_file: list[dict[str, object]] = []
+    errors: list[dict[str, str]] = []
+    if not targets:
+        errors.append({
+            "file": ", ".join(raw_paths),
+            "error": "No SVG files found. Pass an SVG file or a directory containing SVG files.",
+        })
+
+    for svg_path in targets:
+        try:
+            stats = expand_preset_shorthands_in_file(svg_path, dry_run=dry_run)
+        except (OSError, OverflowError, ValueError) as exc:
+            errors.append({"file": str(svg_path), "error": str(exc)})
+            continue
+        if stats.total > 0:
+            changed_files += 1
+            total_shapes += stats.shapes
+            total_clips += stats.clips
+            entry: dict[str, object] = {
+                "file": str(svg_path),
+                "shapes": stats.shapes,
+                "clips": stats.clips,
+            }
+            if stats.items:
+                entry["items"] = list(stats.items)
+            per_file.append(entry)
+
+    if as_json:
+        payload = {
+            "dry_run": dry_run,
+            "files_scanned": len(targets),
+            "files_changed": changed_files,
+            "expanded": total_shapes + total_clips,
+            "shapes": total_shapes,
+            "clips": total_clips,
+            "changed": per_file,
+            "errors": errors,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        prefix = "[PRESET-EXPAND] dry-run" if dry_run else "[PRESET-EXPAND]"
+        chg_label = "would_change" if dry_run else "changed"
+        print(
+            f"{prefix} files={len(targets)} {chg_label}={changed_files} "
+            f"expanded={total_shapes + total_clips} "
+            f"(shapes={total_shapes}, clips={total_clips})"
+        )
+    if errors:
+        for err in errors:
+            print(f"Error: {err['file']}: {err['error']}", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

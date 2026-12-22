@@ -1,10 +1,8 @@
 # Video-delivery Design Reference Manual
 
-Conditional design guidance for presentations whose intended use is recorded, self-running, or video delivery.
+**Trigger** — Load for video/MP4, recorded narration or unattended playback. Ordinary notes, animation or audio alone do not qualify. Apply script rules to explicitly final or literal narration.
 
-**Trigger**: load when the effective delivery purpose is video, recorded narration, or unattended playback, and load its script rules for an explicit final/literal narration input. Speaker notes, animation, or audio requested for an ordinary deck do not activate it alone; explicit video/MP4 delivery does, and Quick additionally activates §3's direct-delivery contract.
-
-**Ownership**: a conditional Generate reference, not a profile or artifact route. Default keeps Strategist and confirmation; Quick keeps its one-pass flow; notes, animation, audio, and native export stages keep their schemas and commands. Under Beautify, its wording/page/order invariants still bind — apply this reference only inside the freedom that profile permits.
+**Scope** — Keep the Generate profile, stage commands and schemas. Preserve Beautify wording, pages and order. Quick Mode direct delivery follows §3.
 
 ---
 
@@ -46,15 +44,17 @@ Conditional design guidance for presentations whose intended use is recorded, se
 - *Scene chrome earns its place* — newly authored scenes do not carry a report-style header, footer, or page number by convention; let the semantic title join the composition and drop running chrome on cover, ending, and breathing scenes. Keep chrome the active profile's fidelity boundary requires, or that genuinely orients, identifies, or attributes.
 - *Screen for orientation, notes for speech* — keywords, structure, evidence, and relationships on the slide; full explanation in notes; never duplicate the narration as body copy, except literal on-screen copy.
 
+**Recorded duration** — budget each slide as audio + max(transition, narration start floor) + padding. With [audio-stage defaults](../workflows/stages/generate-audio.md#step-4-execute-no-further-interaction), allow 1.3 s beyond speech even without transitions (0.8 s floor, 0.5 s padding). Recheck against measured audio after synthesis.
+
 **Page count**: derive page/notes boundaries from scenes, mental-map arcs, endpoints, and duration — not cues or sentences. Profile-fixed count/order/content (1:1/fidelity) permits only existing-neighbor evaluation; never alter those invariants for motion.
 
 ---
 
-## 3. Default and Quick Planning Handoff
+## 3. Planning Handoff by Mode
 
-**Default**: Stage 1 confirms the existing open-text `delivery_context`, no separate video question. When the confirmed value identifies recorded/self-running/video delivery, load this reference before authoring the three Stage-2 solutions and apply its scene grammar to every direction; it adds no catalog or confirmation field. Record delivery context and afterlife in §I, visible states and optional motion jobs in §IX, script/notes policy plus target duration in §X. On the final-script branch, create the frozen `notes/total.md` after the approved roster/lock and before Step 5 or split-mode handoff. Reading mode leans `presentation`; choose `balanced` when close-reading afterlife materially outweighs video delivery.
+**Guided Mode**: Stage 1 confirms the existing open-text `delivery_context`, no separate video question. When the confirmed value identifies recorded/self-running/video delivery, load this reference before Stage 2 and apply its scene grammar to the planned outline; it adds no catalog or confirmation field. Record delivery context and afterlife in §I, visible states and optional motion jobs in §IX, script/notes policy plus target duration in §X. On the final-script branch, create the frozen `notes/total.md` after the approved roster/lock and before Step 5 or split-mode handoff. Reading mode leans `presentation`; choose `balanced` when close-reading afterlife materially outweighs video delivery.
 
-**Quick**: no Stage 1 or video-purpose confirmation. Explicit video/recorded/self-running intent activates this reference after source sufficiency is known and before the one-pass roster, resource, and motion decisions; absent that intent, ordinary Quick behavior. Load the script rules alone when an explicit final/literal narration becomes notes/audio. A pre-SVG `notes/total.md` is an enabled production artifact; Quick still creates no Design Spec, lock, confirmation payload, or storyboard.
+**Quick Mode** — For explicit video, recorded or self-running delivery, apply this guidance after source sufficiency and before one-pass roster, resource and motion decisions. Final narration alone triggers only script rules. Pre-SVG `notes/total.md` adds no confirmation, Design Spec, lock or storyboard.
 
 **Production outcomes**:
 
@@ -63,13 +63,13 @@ Conditional design guidance for presentations whose intended use is recorded, se
 | Spoken delivery or a supplied final script | Enable Speaker Notes |
 | User asks the workflow to synthesize narration | Enable Narration Audio (Speaker Notes is its dependency) |
 | Progressive reveal, continuing geometry, or timed emphasis materially aids explanation | Enable/load the appropriate animation capability |
-| Quick generates a PPTX for recorded, self-running, or video delivery | **Hard rule**: enable Custom Animations before SVG authoring, use semantic groups and page-specific choreography, and complete the stage with a validated `animations.json` before base export; deck-wide `-a auto` and page transitions do not satisfy it; pages or groups may stay static — no coverage quota |
-| Quick directly delivers a narrated video or MP4 | **Mandatory**: also enable Speaker Notes, Narration Audio, and video export; write the complete per-scene narration to `notes/total.md` before P01 as page-design input (agent-authored wording may be finalized after the roster, final/literal input stays verbatim); resolve narration-governed timing before audio, requiring timestamped page-local SRT for cue sync or subtitle delivery |
-| Default generates a recorded or self-running deck and the workflow writes the narration itself | Enable Speaker Notes, Narration Audio, and Custom Animations at Stage 2; write the complete per-scene narration to `notes/total.md` after the approved roster/lock and before Step 5 as page-design input (agent-authored wording may be finalized during final-SVG validation, before audio) |
+| Quick Mode generates a PPTX for recorded, self-running, or video delivery | **Hard rule**: enable Custom Animations before SVG authoring, use semantic groups and page-specific choreography, and complete the stage with a validated `animations.json` before base export; deck-wide `-a auto` and page transitions do not satisfy it; pages or groups may stay static — no coverage quota |
+| Quick Mode directly delivers a narrated video or MP4 | **Mandatory**: also enable Speaker Notes, Narration Audio, and video export; write the complete per-scene narration to `notes/total.md` before P01 as page-design input (agent-authored wording may be finalized after the roster, final/literal input stays verbatim); resolve narration-governed timing before audio, requiring timestamped page-local SRT for cue sync or subtitle delivery |
+| Guided Mode generates a recorded or self-running deck and the workflow writes the narration itself | Enable Speaker Notes, Narration Audio, and Custom Animations at Stage 2; write the complete per-scene narration to `notes/total.md` after the approved roster/lock and before Step 5 as page-design input (agent-authored wording may be finalized during final-SVG validation, before audio) |
 | Self-running signage, animated, no narration | Custom Animations on, notes and audio off, `--auto-advance` dwell above each page's animation total plus reading time |
 | The user explicitly requests static or page-transition-only playback | Keep object animation off; retain the remaining notes/audio/video outcomes |
 
-Default never forces object animation or audio because a deck may later be recorded; the Quick requirement selects the capability, not motion coverage.
+Guided Mode never forces object animation or audio because a deck may later be recorded; the Quick Mode requirement selects the capability, not motion coverage.
 
 ---
 
@@ -79,13 +79,13 @@ When §3 created `notes/total.md` before SVG, read it once before the first SVG 
 
 **Hard rule — script/design consistency**: a final script is literal content. If a finished page introduces a claim or relationship the script does not explain, repair the page or return to planning — never rewrite or pad the script in the late notes pass. Every spoken idea needing visual orientation has a visible state or a deliberate speech-only treatment.
 
-**Motion**: load `animations.md` before SVG authoring whenever the plan needs Morph endpoints or page/object-specific motion, and author every required start/end state and semantic group before the final checker — post-processing cannot invent endpoints or target IDs. Use transitions, reveals, emphasis, and Morph only for a named communication job; `effect: none` remains valid. Auto-running narration uses `after-previous` / `with-previous`, never `on-click`.
+**Motion**: while authoring SVGs, give every animated or Morph-paired semantic unit a descriptive direct-root `<g id>` and author required start/end states (`executor-base.md` §1.3) — post-processing cannot invent endpoints or target IDs. Load `animations.md` + `customize-animations` after all SVGs exist (unless narration timing needs exact transition rules upfront). Use motion only for a communication job; `effect: none` stays valid. Auto-running narration uses `after-previous` / `with-previous`, never `on-click` or click-dependent after-effects (`dim`, `hide-on-next-click`).
 
-**Mandatory when narration governs object motion**: before SVG, load `animations.md` and preserve semantic groups; before audio, create and validate canonical `animations.json`. After the base PPTX/report and timestamped page audio/SRT, map timed groups in `narration_timing.json`, derive `narration_animations.json`, and export the narrated PPTX/MP4. Only derived triggers/delays wait for SRT; identity, effect, and order do not. `-a auto` or inherited fixed stagger is not semantic synchronization. For a user-selected static/page-transition-only Quick exception, or ordinary Default narration-independent deck-wide motion, omit these sidecars and the object-sync claim.
+**Mandatory when narration governs object motion**: author descriptive direct-root semantic groups during SVG creation; once all pages exist, load `animations.md` and author/validate `animations.json` before `quick-verify` and audio. After the base PPTX/report and timestamped audio/SRT, map timed groups in `narration_timing.json`, derive `narration_animations.json`, and export narrated PPTX/MP4. Only derived triggers/delays wait for SRT; identity, effect, and order do not. `-a auto` or fixed stagger is not semantic sync. Static/page-transition-only Quick Mode exceptions or ordinary narration-independent Guided Mode omit these sidecars and object-sync claims.
 
-**Sound effects**: excluded from this pass and planning artifacts. After final SVG/motion, animation post-processing owns on-demand selection and native configuration. For direct narrated MP4, `generate-audio` owns the sound-delivery branch (§5); gain and limiting never enter `animations.json`.
+**Sound effects**: excluded from this pass and planning artifacts. After SVGs and motion are authored, animation post-processing owns selection and native config. For direct narrated MP4, `generate-audio` owns the sound-delivery branch (§5); gain/limiting never enter `animations.json`.
 
-**Production sequence**: after the final SVG check, validate pre-SVG narration against the visible pages (draft-source runs use final-SVG-grounded notes generation instead); split notes, execute the resolved motion path, export the editable PPTX; direct Quick video continues through audio and, when required, timestamped SRT. Narration-governed Custom Animations use the narrated-sidecar flow; narration-independent custom motion exports its canonical timing without an object-sync claim before the narrated PPTX and MP4.
+**Production sequence**: validate pre-SVG narration against final SVGs (or author final-SVG-grounded notes on draft runs), author `animations.json` if enabled, then run `project_manager.py quick-verify` (with `--auto-advance` / `--kiosk` / `--conversion-trace` as needed) → bounded check → `--publish-draft` → `generate-audio`.
 
 ---
 

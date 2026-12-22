@@ -7,8 +7,10 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from xml.etree import ElementTree as ET
 
 
@@ -53,6 +55,56 @@ def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
 
 
 class CalibrateRoleWeightTests(unittest.TestCase):
+    def test_preview_diagnostics_separate_font_coverage_from_bundled_widths(self) -> None:
+        from text_measure import _font_diagnostics, _format_font_diagnostic
+
+        roles = {
+            'title': {'family': 'Georgia, Microsoft YaHei Light'},
+            'subtitle': {'family': 'Missing Family'},
+        }
+        with patch('text_measure.subprocess.run') as run:
+            run.side_effect = [
+                subprocess.CompletedProcess([], 0, 'Georgia\n20-7e'),
+                subprocess.CompletedProcess([], 0, 'Microsoft YaHei,Microsoft YaHei Light\n4e00-9fff'),
+                subprocess.CompletedProcess([], 0, 'Verdana\n20-7e 2192'),
+                subprocess.CompletedProcess([], 0, 'Microsoft YaHei\n4e00-9fff'),
+            ]
+            title, east_asian, subtitle, _ = _font_diagnostics(roles, ['A→中'])
+        self.assertEqual(title['advance_source'], 'bundled')
+        self.assertEqual(title['missing_glyphs'], ['→'])
+        self.assertEqual(len(title['digit_widths_em']), 9)
+        message = _format_font_diagnostic(title)
+        for phrase in ('old-style', '0.430–0.614em', 'U+2192'):
+            self.assertIn(phrase, message)
+        self.assertFalse(east_asian['substituted'])
+        self.assertEqual(east_asian['missing_glyphs'], [])
+        self.assertEqual(subtitle['advance_source'], 'heuristic')
+        self.assertTrue(subtitle['substituted'])
+        self.assertEqual(subtitle['preview'], 'Verdana')
+        self.assertEqual(subtitle['missing_glyphs'], [])
+
+    def test_calibration_without_fontconfig_keeps_tabular_digit_metrics(self) -> None:
+        from text_measure import _font_diagnostics
+
+        roles = {name: {'family': name} for name in ('Cambria', 'Arial', 'Consolas')}
+        with patch('text_measure.subprocess.run', side_effect=FileNotFoundError):
+            diagnostics = _font_diagnostics(roles, ['A→'])
+        for info, width in zip(diagnostics, (0.5537, 0.5562, 0.55)):
+            self.assertIsNone(info['preview'])
+            self.assertIsNone(info['missing_glyphs'])
+            self.assertEqual(info['digit_widths_em'], [width])
+            self.assertFalse(info['old_style_numerals'])
+
+    def test_calibration_cli_reports_target_and_digit_source(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = _run_cli('calibrate', tmp, '--role', 'title:Georgia:40', '--sample', '→')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for phrase in ('target=Georgia', 'preview=', 'advances=bundled', 'old-style'):
+                self.assertIn(phrase, result.stdout)
+            path = Path(tmp) / 'validation' / 'text_calibration.json'
+            info, = json.loads(path.read_text(encoding='utf-8'))['font_diagnostics']
+            self.assertEqual(info['target'], 'Georgia')
+
     def test_role_argument_accepts_a_bold_suffix(self) -> None:
         from text_measure import _role_argument
 
@@ -60,8 +112,6 @@ class CalibrateRoleWeightTests(unittest.TestCase):
         self.assertEqual(_role_argument('title:Arial:36:bold'), ('title', 'Arial', 36.0, 'bold'))
 
     def test_bold_role_calibrates_wider(self) -> None:
-        import tempfile
-        from pathlib import Path
         from text_measure import _calibration_payload
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -386,6 +436,27 @@ class TextMeasureTests(unittest.TestCase):
                     measure_text(text, size=16, family=family, include_headroom=False),
                     crude,
                 )
+
+    def test_cjk_latin_advances_match_unscaled_hmtx(self) -> None:
+        from svg_to_pptx.drawingml.utils import get_font_advances
+
+        # Sum of hmtx advances at 40px, without kerning or frame headroom.
+        for family, weight, expected in (
+            ('Microsoft YaHei', 'normal', 503.49609375),
+            ('Microsoft YaHei', 'bold', 526.015625),
+            ('Microsoft YaHei Light', 'normal', 480.13671875),
+            ('SimSun', 'normal', 460.0),
+            ('DengXian', 'normal', 441.42578125),
+            ('DengXian', 'bold', 461.50390625),
+            ('DengXian Light', 'normal', 432.578125),
+        ):
+            with self.subTest(family=family, weight=weight):
+                advances = get_font_advances(family, weight)
+                self.assertTrue({chr(n) for n in range(32, 127)} <= advances.keys())
+                self.assertTrue(set('¥€£–—·\u00a0“”‘’…') <= advances.keys())
+                width = measure_text('FY2026 Cloud FinOps 43%', size=40, family=family,
+                                     weight=weight, include_headroom=False)
+                self.assertLess(abs(width / expected - 1), 0.005)
 
     def test_bundled_families_use_each_run_style(self) -> None:
         # Sum of the supplied A, i, W, and e-acute advances in each face.
@@ -848,6 +919,149 @@ class MonospaceFamilyHintTests(unittest.TestCase):
         for family in ('Victor Mono', 'Source Code Pro'):
             with self.subTest(family=family):
                 self.assertIsNotNone(_monospace_advance_em({'font_family': family}))
+
+
+class CjkMixedWrapRegressionTests(unittest.TestCase):
+    def test_cjk_square_unit_uses_fullwidth_and_ea_font_slot(self) -> None:
+        from svg_to_pptx.drawingml.utils import (
+            is_cjk_char,
+            parse_font_family,
+            resolve_text_run_fonts,
+        )
+
+        self.assertTrue(is_cjk_char('㎡'))
+        self.assertTrue(is_cjk_char('㎢'))
+        fonts = parse_font_family('Consolas, Microsoft YaHei, monospace')
+        resolved = resolve_text_run_fonts('32,293㎡', fonts)
+        self.assertEqual(resolved['latin'], 'Consolas')
+        self.assertEqual(resolved['ea'], 'Microsoft YaHei')
+        widths = estimate_text_cluster_widths(
+            '32,293㎡', 34.0, 'bold', font_family='Consolas, Microsoft YaHei, monospace',
+        )
+        self.assertAlmostEqual(widths[-1], 34.0)
+
+    def test_latin_advance_resolution_matches_drawingml_slot_regardless_of_stack_order(self) -> None:
+        w1 = measure_text('OMA/SANAA', size=20, family='Microsoft YaHei, Segoe UI', include_headroom=False)
+        w2 = measure_text('OMA/SANAA', size=20, family='Segoe UI, Microsoft YaHei', include_headroom=False)
+        self.assertAlmostEqual(w1, w2, places=3)
+
+    def test_contextual_cjk_quotes_and_name_dot_preserve_pure_latin_punctuation(self) -> None:
+        cn_quote_widths = estimate_text_cluster_widths('“观展”', 20.0, font_family='Microsoft YaHei, Segoe UI')
+        self.assertAlmostEqual(cn_quote_widths[0], 20.0)
+        self.assertAlmostEqual(cn_quote_widths[-1], 20.0)
+
+        en_quote_widths = estimate_text_cluster_widths('“Design”', 20.0, font_family='Microsoft YaHei, Segoe UI')
+        self.assertLess(en_quote_widths[0], 10.0)
+
+        cn_dot_widths = estimate_text_cluster_widths('大卫·格芬', 36.0, font_family='SimSun, Cambria')
+        self.assertGreaterEqual(cn_dot_widths[2], 36.0 * 0.75)
+
+        en_dot_widths = estimate_text_cluster_widths('F011 · F040', 18.0, font_family='Microsoft YaHei, Segoe UI')
+        self.assertLess(en_dot_widths[5], 18.0 * 0.4)
+
+    def test_direct_cjk_latin_switch_adds_headroom_only_on_mixed_nonspace_runs(self) -> None:
+        pure_en_raw = measure_text('design 2026', size=34, family='Arial', include_headroom=False)
+        pure_en = measure_text('design 2026', size=34, family='Arial', include_headroom=True)
+        self.assertAlmostEqual(pure_en, pure_en_raw * 1.06, places=2)
+
+        mixed_raw = measure_text('7座', size=34, family='Consolas, Microsoft YaHei', include_headroom=False)
+        mixed = measure_text('7座', size=34, family='Consolas, Microsoft YaHei', include_headroom=True)
+        self.assertGreater(mixed, mixed_raw * 1.06 + 5.0)
+
+    def test_preserve_multiline_paragraph_gets_headroom_and_end_anchor_stays_aligned(self) -> None:
+        import tempfile
+        import xml.etree.ElementTree as ET
+        from svg_to_pptx.drawingml.converter import convert_svg_to_slide_shapes
+        from svg_to_pptx.drawingml.elements import TEXT_FLOW_PRESERVE
+
+        svg_body = '''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" font-family="Microsoft YaHei, Segoe UI">
+          <g id="p11_col" data-pptx-bounds="56 172 356 200">
+            <text x="56" y="278" font-size="20" fill="#2C2A27">安藤忠雄（回游园林）与彼得·卒姆托<tspan x="56" dy="28">（艺术方舟）的静谧秩序。</tspan></text>
+          </g>
+          <g id="p08_kpi" data-pptx-bounds="900 40 324 100">
+            <text x="1224" y="90" font-family="Georgia, SimSun" font-size="34" font-weight="bold" text-anchor="end" fill="#1C1B19">20年 · $7.24亿</text>
+          </g>
+        </svg>'''
+        ns = {'a': 'http://schemas.openxmlformats.org/drawingml/2006/main', 'p': 'http://schemas.openxmlformats.org/presentationml/2006/main'}
+        with tempfile.TemporaryDirectory() as tmp:
+            svg_path = Path(tmp) / 'slide.svg'
+            svg_path.write_text(svg_body, encoding='utf-8')
+            preserve_xml, *_ = convert_svg_to_slide_shapes(
+                str(svg_path), resource_root=Path(tmp), text_flow=TEXT_FLOW_PRESERVE,
+            )
+            reflow_xml, *_ = convert_svg_to_slide_shapes(
+                str(svg_path), resource_root=Path(tmp), text_flow='reflow',
+            )
+
+        p_root = ET.fromstring(preserve_xml)
+        r_root = ET.fromstring(reflow_xml)
+        p_sps = p_root.findall('.//p:sp', ns)
+        r_sps = r_root.findall('.//p:sp', ns)
+        # Preserve multi-line paragraph has wider frame than reflow (which keeps exact constraint)
+        p_para_cx = int(p_sps[0].find('.//a:ext', ns).attrib['cx']) / 9525.0
+        r_para_cx = int(r_sps[0].find('.//a:ext', ns).attrib['cx']) / 9525.0
+        self.assertGreater(p_para_cx, 350.0)
+        self.assertGreater(p_para_cx, r_para_cx + 15.0)
+        # End-anchored text keeps its right edge pinned near x=1224 + padding
+        end_off_x = int(p_sps[1].find('.//a:off', ns).attrib['x']) / 9525.0
+        end_cx = int(p_sps[1].find('.//a:ext', ns).attrib['cx']) / 9525.0
+        self.assertAlmostEqual(end_off_x + end_cx, 1224.0 + 34.0 * 0.04, delta=1.5)
+
+    def test_space_separated_cjk_latin_switches_get_headroom_while_pure_cjk_nbsp_does_not(self) -> None:
+        from svg_to_pptx.drawingml.elements import _estimate_run_width_with_headroom
+
+        # Space-separated CJK<->Latin/symbol runs get 0.18em per non-whitespace script switch
+        w_dot = _estimate_run_width_with_headroom({
+            'text': '感知 · 决策', 'font_size': 14, 'font_family': 'Microsoft YaHei, Segoe UI',
+        })
+        w_date = _estimate_run_width_with_headroom({
+            'text': '2026 年 4 月开幕', 'font_size': 14, 'font_family': 'Microsoft YaHei, Segoe UI',
+        })
+        w_week = _estimate_run_width_with_headroom({
+            'text': '第 1–2 周', 'font_size': 22, 'font_weight': '700', 'font_family': 'SimSun, Cambria',
+        })
+        self.assertGreater(w_dot, 74.0)
+        self.assertGreater(w_date, 116.0)
+        self.assertGreater(w_week, 108.0)
+
+        # Pure CJK separated only by NBSP has zero script switches (no false widening)
+        w_nbsp = _estimate_run_width_with_headroom({
+            'text': '丙\u00a0한', 'font_size': 14, 'font_family': 'Microsoft YaHei, Segoe UI',
+        })
+        self.assertLess(w_nbsp, 36.0)
+
+    def test_cover_and_chapter_roles_inherit_title_family_from_spec_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            (project / 'spec_lock.md').write_text(
+                '<!-- ppt-master-schema: spec-lock/v1 -->\n'
+                '# Execution Lock\n\n'
+                '## typography\n'
+                '- title_family: SimSun, Cambria\n'
+                '- body_family: Microsoft YaHei, Arial\n'
+                '- cover: 58\n'
+                '- chapter: 48\n'
+                '- title: 34\n'
+                '- subtitle: 24\n'
+                '- body: 22\n'
+                '- display: 40\n'
+                '- annotation: 16\n',
+                encoding='utf-8',
+            )
+            result = _run_cli('calibrate', str(project))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rows = {}
+            for line in result.stdout.splitlines():
+                if ' | ' in line and not line.startswith(('role |', '---')):
+                    parts = [p.strip() for p in line.split('|')]
+                    rows[parts[0]] = parts[1]
+            self.assertEqual(rows['cover'], 'SimSun, Cambria')
+            self.assertEqual(rows['chapter'], 'SimSun, Cambria')
+            self.assertEqual(rows['title'], 'SimSun, Cambria')
+            self.assertEqual(rows['subtitle'], 'SimSun, Cambria')
+            self.assertEqual(rows['body'], 'Microsoft YaHei, Arial')
+            self.assertEqual(rows['display'], 'Microsoft YaHei, Arial')
+            self.assertEqual(rows['annotation'], 'Microsoft YaHei, Arial')
 
 
 if __name__ == '__main__':

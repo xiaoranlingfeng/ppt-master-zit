@@ -2,7 +2,7 @@
 """
 PPT Master - Visualization Catalog Resolver
 
-Resolve chart and table references from their live family indexes.
+Resolve chart and table references to SVG assets or generator capabilities.
 
 Historical ``page_charts`` structure keys remain readable as intent-only
 compatibility values. They do not resolve to SVG assets and are never part of
@@ -36,6 +36,7 @@ _FAMILY_SPECS = {
     "table": ("tables", "tables_index.json", "tables"),
 }
 VISUALIZATION_SVG_KIND = "visualization-svg"
+VISUALIZATION_GENERATOR_KIND = "visualization-generator"
 LEGACY_STRUCTURE_INTENT_KIND = "legacy-structure-intent"
 
 # Frozen from the 36 Structure entries published in origin/main's historical
@@ -89,18 +90,19 @@ class VisualizationCatalogError(RuntimeError):
 
 @dataclass(frozen=True)
 class VisualizationEntry:
-    """One live SVG entry or one frozen legacy Structure intent."""
+    """One live reference or one frozen legacy Structure intent."""
 
     family: str
     key: str
     summary: str
-    path: Path | None
+    path: Path | None = None
     kind: str = VISUALIZATION_SVG_KIND
+    generator: dict[str, object] | None = None
 
     @property
     def reference(self) -> str:
         """Return the canonical live ``family/key`` reference."""
-        if self.kind != VISUALIZATION_SVG_KIND:
+        if self.kind == LEGACY_STRUCTURE_INTENT_KIND:
             raise VisualizationCatalogError(
                 f"legacy Structure intent {self.key!r} has no canonical reference"
             )
@@ -111,9 +113,14 @@ class VisualizationEntry:
         """Return the Skill-relative SVG path."""
         if self.path is None:
             raise VisualizationCatalogError(
-                f"{self.key!r} is a legacy Structure intent without an SVG path"
+                f"{self.key!r} has no SVG path ({self.kind})"
             )
-        return self.path.relative_to(_SCRIPTS_DIR.parent).as_posix()
+        try:
+            return self.path.relative_to(_SCRIPTS_DIR.parent).as_posix()
+        except ValueError as exc:
+            raise VisualizationCatalogError(
+                f"{self.reference!r} resolves outside the Skill: {self.path}"
+            ) from exc
 
 
 @dataclass(frozen=True)
@@ -122,6 +129,21 @@ class VisualizationCatalog:
 
     entries: dict[str, VisualizationEntry]
     aliases: dict[str, str]
+
+
+def visualization_resolution_payload(entry: VisualizationEntry) -> dict[str, object]:
+    """Serialize a resolution with only the fields supported by its kind."""
+    payload: dict[str, object] = {}
+    if entry.kind == VISUALIZATION_SVG_KIND:
+        payload.update(reference=entry.reference, path=entry.display_path)
+    elif entry.kind == VISUALIZATION_GENERATOR_KIND:
+        payload.update(reference=entry.reference, generator=entry.generator)
+    elif entry.kind != LEGACY_STRUCTURE_INTENT_KIND:
+        raise VisualizationCatalogError(
+            f"{entry.key!r} resolves to unsupported kind {entry.kind!r}"
+        )
+    payload.update(family=entry.family, key=entry.key, kind=entry.kind)
+    return payload
 
 
 def visualization_families() -> tuple[str, ...]:
@@ -149,6 +171,32 @@ def _normalize_families(families: Iterable[str] | None) -> tuple[str, ...]:
     if not normalized:
         raise VisualizationCatalogError("at least one visualization family is required")
     return tuple(normalized)
+
+
+def _validate_generator(family: str, key: str, generator: dict[str, object]) -> None:
+    """Check built-in routes while leaving extension metadata to its owner."""
+    tool = generator.get("tool")
+    if generator.keys() & {"tool", "type", "kind"} and (not isinstance(tool, str) or not tool.strip()):
+        raise VisualizationCatalogError(f"{family}/{key} needs a non-empty generator tool for this route")
+    if tool == "data_visual_svg.py":
+        from visualization_layout.spec import CHARTS, TABLES
+
+        supported = CHARTS if family == "chart" else TABLES
+        if key not in supported or generator.get("type") != key:
+            raise VisualizationCatalogError(
+                f"{family}/{key} requires a supported {family} generator type matching its key "
+                f"for {tool}, got {generator.get('type')!r}"
+            )
+    elif tool == "diagram_fragment_svg.py":
+        from diagram_layout.capabilities import INPUTS
+
+        # Other diagram kinds describe qualitative structures outside this catalog.
+        kind = generator.get("kind")
+        if (family, key) != ("chart", "word_cloud") or kind != "wordcloud" or kind not in INPUTS:
+            raise VisualizationCatalogError(
+                f"{family}/{key} cannot use {tool} with generator kind {kind!r}. "
+                "Only chart/word_cloud uses kind 'wordcloud'."
+            )
 
 
 def _load_family(family: str) -> tuple[dict[str, VisualizationEntry], dict[str, str]]:
@@ -184,11 +232,31 @@ def _load_family(family: str) -> tuple[dict[str, VisualizationEntry], dict[str, 
             raise VisualizationCatalogError(
                 f"{family} catalog entry {raw_key!r} has no non-empty summary"
             )
+        generator = raw_item.get("generator")
+        default_kind = (
+            VISUALIZATION_GENERATOR_KIND if generator is not None else VISUALIZATION_SVG_KIND
+        )
+        kind = raw_item.get("kind", default_kind)
+        if kind == VISUALIZATION_GENERATOR_KIND:
+            if not isinstance(generator, dict) or not generator or raw_item.get("path") is not None:
+                raise VisualizationCatalogError(
+                    f"{family}/{raw_key} requires a non-empty generator object and no path"
+                )
+            _validate_generator(family, raw_key, generator)
+            path = None
+        elif kind == VISUALIZATION_SVG_KIND and generator is None:
+            path = (family_dir / f"{raw_key}.svg").resolve()
+        else:
+            raise VisualizationCatalogError(
+                f"{family}/{raw_key} has an invalid or conflicting resolution kind {kind!r}"
+            )
         entry = VisualizationEntry(
             family=family,
             key=raw_key,
             summary=summary.strip(),
-            path=(family_dir / f"{raw_key}.svg").resolve(),
+            path=path,
+            kind=kind,
+            generator=generator,
         )
         entries[entry.reference] = entry
 
@@ -245,7 +313,10 @@ def load_visualization_entries(
     return load_visualization_catalog(families).entries
 
 
-def _require_svg(entry: VisualizationEntry) -> VisualizationEntry:
+def _require_live(entry: VisualizationEntry) -> VisualizationEntry:
+    """Check filesystem availability only for the selected SVG reference."""
+    if entry.kind == VISUALIZATION_GENERATOR_KIND:
+        return entry
     if entry.kind != VISUALIZATION_SVG_KIND:
         raise VisualizationCatalogError(
             f"{entry.family}/{entry.key} has unsupported kind {entry.kind!r}"
@@ -269,7 +340,11 @@ def resolve_visualization_reference(
     Legacy Structure intents are accepted only when ``allow_legacy_bare`` is
     true. A qualified ``structure/<key>`` is never a live reference.
     """
-    normalized = str(value).strip().casefold()
+    identifier = str(value).strip()
+    # Case folding can otherwise turn non-ASCII letters into registered keys.
+    if not identifier.isascii():
+        raise VisualizationCatalogError(f"invalid visualization reference {value!r}")
+    normalized = identifier.casefold()
     if not normalized:
         raise VisualizationCatalogError("visualization reference must not be empty")
 
@@ -295,7 +370,7 @@ def resolve_visualization_reference(
             raise VisualizationCatalogError(
                 f"canonical visualization reference {value!r} is not registered"
             )
-        return _require_svg(entry)
+        return _require_live(entry)
 
     if not allow_legacy_bare:
         raise VisualizationCatalogError(
@@ -322,7 +397,6 @@ def resolve_visualization_reference(
                     "Frozen legacy page_charts Structure intent; author the "
                     "page structure from its semantic relationships."
                 ),
-                path=None,
                 kind=LEGACY_STRUCTURE_INTENT_KIND,
             )
         )
@@ -344,12 +418,8 @@ def resolve_visualization_reference(
         )
     resolved = next(iter(unique_matches.values()))
     if resolved.kind == LEGACY_STRUCTURE_INTENT_KIND:
-        if resolved.path is not None:
-            raise VisualizationCatalogError(
-                f"legacy Structure intent {resolved.key!r} must not have an asset path"
-            )
         return resolved
-    return _require_svg(resolved)
+    return _require_live(resolved)
 
 
 if __name__ == "__main__" and any(

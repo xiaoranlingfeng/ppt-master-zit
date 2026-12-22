@@ -344,8 +344,8 @@ Outputs (per source deck, prefixed by file stem):
 `project_manager.py import-sources` runs this automatically for PPTX/PPTM/PPSX/PPSM/POTX/POTM inputs and stores the bundle directly under `analysis/`. Multi-deck per project: each deck uses its archived stem, including any collision suffix, for `<stem>.*` artifacts and its `decks[]` entry in the shared `source_profile.json` index. Re-running intake for an existing archived stem replaces its entry. The beautify profile stays single-deck and reads one chosen deck's `<stem>.*` artifacts.
 
 Usage boundary:
-- Standard generation uses these fields as facts and recommendation candidates; it does not inherit source slide coordinates or page order by default.
-- Beautify promotes selected identity/content fields into locked constraints after confirmation and redraws SmartArt meaning with ordinary editable shapes.
+- Ordinary generation uses these fields as facts and recommendation candidates. Source coordinates and page order remain optional by default.
+- Beautify preserves wording, order and page count, then redraws SmartArt relationships with editable shapes. Quick Mode resolves identity directly. Guided Mode confirms it during planning.
 
 ## `pptx_to_svg.py`
 
@@ -548,6 +548,8 @@ SVG fallback and core payload colors, while native opt-in may still normalize
 unmodeled alpha, line, marker, or no-fill details. Line-chart null values keep
 their gaps: an isolated value has no connecting segment, while its configured
 marker and data label remain visible and its numeric value stays in the payload.
+Pie and doughnut charts treat `<c:firstSliceAng val="360"/>` as a full turn equivalent
+to zero. Other nonzero starts and out-of-range angles remain unsupported.
 Common General, decimal,
 grouped, percent, and simple currency-prefix data-label formats render
 deterministically; an unknown Excel format program keeps the active payload but
@@ -771,6 +773,14 @@ python3 scripts/source_to_md/web_to_md.py https://example.com -o output.md
 python3 scripts/source_to_md/web_to_md.py https://example.com --emit-result /tmp/result.json
 python3 scripts/source_to_md/web_to_md.py https://example.com -o evidence.md --no-images
 ```
+
+For a single HTML page, `--inspect-images` prints one JSON object with the page URL,
+title, count and unique image candidates (1-based index, URL, alt, caption).
+It downloads no images and writes nothing. Repeat with `--select-images 1,3` to
+save just those images and the usual `<stem>_files/image_manifest.json` alongside
+the Markdown. Other links stay remote. `--max-images N` caps candidates per page
+in selection or document order (default unlimited). `--image-timeout 10` sets
+the per-image HTTP timeout in seconds without changing the page timeout.
 
 When `curl_cffi` is installed (included in `requirements.txt`), this script
 automatically impersonates a modern Chrome TLS fingerprint, which lets it

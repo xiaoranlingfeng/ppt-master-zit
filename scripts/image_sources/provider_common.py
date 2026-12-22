@@ -237,16 +237,10 @@ class AssetCandidate:
 # ---------------------------------------------------------------------------
 #
 # Web image APIs do keyword matching against image metadata, not semantic
-# search. Long, descriptive queries with brand names, HEX codes, and
-# composition notes return zero results. We progressively trim the query
-# down to the most concrete nouns.
+# search. Trim composition notes and filler while keeping brand names
+# available for both fallback queries and relevance scoring.
 
 _NOISE_WORDS = frozenset({
-    # Brand / product names
-    "claude", "openai", "gpt", "gemini", "copilot", "chatgpt", "midjourney",
-    "stable", "diffusion", "dall-e", "cursor", "anthropic", "microsoft",
-    "google", "apple", "meta", "nvidia", "tesla",
-    # Generic filler
     "using", "with", "from", "that", "this", "have", "been", "will",
     "into", "more", "also", "very", "some", "than", "them", "other",
 })
@@ -278,7 +272,7 @@ def simplify_query(query: str, max_words: int = 4) -> str:
 
     Strategy:
       1. Strip HEX color codes and parenthetical asides.
-      2. Drop hard-noise words (brand names, generic filler).
+      2. Drop generic filler.
       3. Drop soft-noise words ONLY if concrete nouns remain.
       4. If the result would be empty, return the original query
          (fail-open: better an over-broad search than zero results).
@@ -524,6 +518,20 @@ def score_candidate(candidate: AssetCandidate, request: ImageSearchRequest) -> f
     return score
 
 
+def _non_ascii_query_chunks(query: str) -> list[str]:
+    """Extract normalized non-ASCII terms (e.g. CJK) for review relevance checks."""
+    cleaned = re.sub(r"#[0-9a-fA-F]{3,8}", "", query)
+    cleaned = re.sub(r"\([^)]*\)", "", cleaned)
+    chunks: list[str] = []
+    for raw in cleaned.split():
+        word = raw.strip(_TOKEN_STRIP_CHARS)
+        if word and not word.isascii():
+            norm = _normalize_match_text(word)
+            if norm:
+                chunks.append(norm)
+    return chunks
+
+
 def score_review_candidate(
     candidate: AssetCandidate,
     request: ImageSearchRequest,
@@ -531,9 +539,11 @@ def score_review_candidate(
     """Score a wider visual-review pool without weakening automatic selection.
 
     Metadata-verified candidates retain priority. A near match may enter the
-    thumbnail sheet only when at most one required identity group is missing
-    and the candidate still has meaningful relevance to the query that found
-    it. This never authorizes best-only download; ``score_candidate`` remains
+    thumbnail sheet only when at least one required identity group already
+    matched (2+ active groups with at most one missing) and the candidate still
+    has meaningful relevance to the query that found it. This prevents
+    zero-match stock noise from flooding single-group entity queries while
+    keeping multi-group visual verification working. ``score_candidate`` remains
     the automatic-selection gate.
     """
     strict_score = score_candidate(candidate, request)
@@ -542,18 +552,32 @@ def score_review_candidate(
     if not request.required_terms:
         return strict_score
 
+    active_groups = [
+        group
+        for group in request.required_terms
+        if _term_group_alternatives(group)
+    ]
     missing = missing_required_terms(candidate, request.required_terms)
-    if len(missing) != 1:
+    if len(active_groups) < 2 or len(missing) != 1:
         return float("-inf")
+
+    query = candidate.discovery_query or request.query
+    ascii_query = query if _query_tokens(query) else request.query
+    if _query_tokens(ascii_query):
+        relevance = compute_relevance(candidate, ascii_query)
+        if relevance < 0.5:
+            return float("-inf")
+    else:
+        chunks = _non_ascii_query_chunks(query) or _non_ascii_query_chunks(request.query)
+        text = _normalize_match_text(_candidate_text(candidate))
+        if not chunks or not any(_contains_term(chunk, text) for chunk in chunks):
+            return float("-inf")
 
     discovery_request = replace(
         request,
-        query=candidate.discovery_query or request.query,
+        query=ascii_query,
         required_terms=(),
     )
-    relevance = compute_relevance(candidate, discovery_request.query)
-    if relevance < 0.5:
-        return float("-inf")
     relaxed_score = score_candidate(candidate, discovery_request)
     if relaxed_score == float("-inf"):
         return relaxed_score
@@ -586,6 +610,8 @@ def build_attribution_text(filename: str, candidate: AssetCandidate) -> str:
     provider_name = PROVIDER_DISPLAY_NAMES.get(
         candidate.provider, candidate.provider or "unknown"
     )
+    if candidate.provider == "direct-url":
+        provider_name = candidate.source_page_url or candidate.download_url
 
     parts: list[str] = [filename or candidate.download_url or "image"]
     middle: list[str] = []

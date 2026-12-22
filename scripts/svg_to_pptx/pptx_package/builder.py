@@ -29,6 +29,7 @@ from pptx import Presentation
 
 from pptx_embedded_fonts import (
     FONT_CONTENT_TYPE,
+    FONT_PRESENTATION_ATTRIBUTES,
     FONT_REL_TYPE,
     PML_NS as EMBEDDED_FONT_PML_NS,
     REL_NS as EMBEDDED_FONT_REL_NS,
@@ -58,6 +59,7 @@ from pptx_transitions import (
 )
 from pptx_animations import (
     ANIMATION_TIMING_OPTION_FIELDS,
+    after_effect_requires_click,
     animation_seconds_to_milliseconds,
     create_sequence_timing_xml,
     normalize_animation_effect,
@@ -79,21 +81,27 @@ from pptx_ooxml.package import PackagePartRegistry, prune_unreferenced_directory
 from language_tags import language_uses_rtl, office_language_tag
 from hyperlink_contract import (
     HYPERLINK_REL_TYPE,
+    SLIDE_JUMP_ACTION,
+    effective_top_level,
     trigger_shape_hyperlink_errors,
 )
 
 from ..animation_config import (
     MorphPair,
     animation_group_effect_entries,
+    morph_group_overrides,
+    ordered_animation_effects,
     resolve_morph_pairs,
     resolve_slide_animation_config,
 )
+from ..canvas_contract import slide_size_type as _slide_size_type
 from ..drawingml.context import resolve_text_flow
 from ..drawingml.converter import convert_svg_to_slide_shapes
 from ..drawingml.theme_colors import (
     ThemeColorError,
     ThemeColorSpec,
     apply_theme_color_spec,
+    resolve_structured_colors,
     rewrite_chart_accent_colors,
 )
 from ..drawingml.theme_fonts import (
@@ -101,6 +109,7 @@ from ..drawingml.theme_fonts import (
     ThemeFontSpec,
     apply_master_text_style_spec,
     apply_theme_font_spec,
+    resolve_theme_fonts,
 )
 from ..drawingml.utils import EMU_PER_PX, detect_text_lang
 from ..semantic_markers import (
@@ -152,6 +161,7 @@ from .template_structure import (
     parse_preserve_slides,
     parse_template_slides,
     template_placeholder_bindings,
+    template_replication_mode,
 )
 from .template_validation import validate_pptx_template_package
 
@@ -172,19 +182,6 @@ THEME_REL_TYPE = (
 )
 THEME_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.theme+xml"
 PML_NS = "http://schemas.openxmlformats.org/presentationml/2006/main"
-
-# ST_SlideSizeType tokens for the standard screen ratios; every other canvas
-# (portrait story, banner, print) is ``custom``. python-pptx's default
-# template says ``screen4x3`` whatever cx/cy are set to afterwards.
-_SLIDE_SIZE_TYPES = ((4, 3, "screen4x3"), (16, 9, "screen16x9"), (16, 10, "screen16x10"))
-
-
-def _slide_size_type(width_emu: int, height_emu: int) -> str:
-    """Return the ``p:sldSz type`` token matching a slide size."""
-    for ratio_w, ratio_h, token in _SLIDE_SIZE_TYPES:
-        if abs(width_emu * ratio_h - height_emu * ratio_w) <= max(width_emu, height_emu) // 200:
-            return token
-    return "custom"
 
 
 def _set_slide_size_type(presentation, width_emu: int, height_emu: int) -> None:
@@ -553,8 +550,8 @@ def _trace_chrome_shape_ids(
     for event in trace.get("events", []):
         if event.get("decision") != "native":
             continue
-        if event.get("animation_override"):
-            # Explicitly animated chrome stays slide-local.
+        if event.get("animation_override") or event.get("identity_required"):
+            # Timing and Morph references need slide-local shapes.
             continue
         semantic_role = event.get("data-pptx-role")
         placeholder = event.get("data-pptx-placeholder")
@@ -618,8 +615,9 @@ def _roundtrip_morph_shape_ids(svg_path: Path, group_ids: set[str]) -> dict[tupl
         return {}
     root = ET.parse(svg_path).getroot()
     result: dict[tuple[str, str], int] = {}
+    units = [effective_top_level(child) for child in root]
     for group_id in sorted(group_ids):
-        groups = [node for node in root if node.tag == '{http://www.w3.org/2000/svg}g'
+        groups = [node for node in units if node.tag == '{http://www.w3.org/2000/svg}g'
                   and node.get('id') == group_id]
         shape_id = groups[0].get('data-pptx-shape-id', '') if len(groups) == 1 else ''
         if (not shape_id.isdecimal()
@@ -820,6 +818,20 @@ def _timing_shape_ids(root: ET.Element) -> set[str]:
         for elem in root.findall(f".//{{{PML_NS}}}timing//{{{PML_NS}}}spTgt")
         if elem.attrib.get("spid")
     }
+
+
+def _slide_local_shape_ids(root: ET.Element) -> set[str]:
+    """Keep connected shapes and their enclosing groups off shared masters and layouts."""
+    local = _timing_shape_ids(root)
+    targets = {node.get("id") for tag in ("stCxn", "endCxn")
+               for node in root.iter(f"{{{DML_NS}}}{tag}")}
+    if targets:
+        for shape_id, shape in _top_level_shapes_by_id(root).items():
+            if targets.intersection(_shape_ids_in_element(shape)) or any(
+                shape.find(f".//{{{DML_NS}}}{tag}") is not None for tag in ("stCxn", "endCxn")
+            ):
+                local.add(shape_id)
+    return local
 
 
 def _relationship_ids_in_shape(elem: ET.Element) -> set[str]:
@@ -2977,7 +2989,7 @@ def _promote_common_chrome_shapes_to_layouts(
                 "rels": _read_relationships(rels_path),
                 "root": root,
                 "shapes": _top_level_shapes_by_id(root),
-                "timing_shape_ids": _timing_shape_ids(root),
+                "local_shape_ids": _slide_local_shape_ids(root),
                 "tokens": _trace_chrome_shape_ids(trace_by_slide.get(slide_num)),
                 "tree": tree,
             }
@@ -2998,7 +3010,7 @@ def _promote_common_chrome_shapes_to_layouts(
                     break
                 shape_id = shape_ids[0]
                 shape = state["shapes"].get(shape_id)
-                if shape is None or shape_id in state["timing_shape_ids"]:
+                if shape is None or shape_id in state["local_shape_ids"]:
                     break
                 if not _shape_relationships_supported(shape, state["rels"]):
                     break
@@ -3335,10 +3347,8 @@ def _append_shape_to_runtime_slide(
     _slide_sp_tree(state).append(clone)
 
 
-def _presentation_slide_size_emu(extract_dir: Path) -> tuple[int, int]:
+def _presentation_slide_size_emu(root: ET.Element) -> tuple[int, int]:
     """Return the package slide size in EMU."""
-    presentation_path = extract_dir / "ppt" / "presentation.xml"
-    root = ET.parse(presentation_path).getroot()
     slide_size = root.find(f"{{{PML_NS}}}sldSz")
     if slide_size is None:
         raise TemplateStructureError("presentation.xml has no p:sldSz")
@@ -3650,10 +3660,10 @@ def _move_template_static_shape(
         )
     for state, shape in zip(states, resolved_shapes):
         shape_id = _shape_id(shape)
-        if shape_id and shape_id in _timing_shape_ids(state.root):
+        if shape_id and shape_id in _slide_local_shape_ids(state.root):
             raise TemplateStructureError(
                 f"{state.spec.svg_path.name}: structure element {item.element_id!r} "
-                "is referenced by slide timing"
+                "is referenced by slide timing or a connector"
             )
         if not _shape_relationships_supported(shape, state.rels):
             raise TemplateStructureError(
@@ -4003,6 +4013,11 @@ def _placeholder_text_body(
             "Click to add content",
         )
     ET.SubElement(paragraph, f"{{{DML_NS}}}endParaRPr", {"lang": "en-US"})
+    # Relationship IDs on slide text cannot address targets from the Layout.
+    for props in tx_body.iter():
+        for child in list(props):
+            if child.tag in {f"{{{DML_NS}}}hlinkClick", f"{{{DML_NS}}}hlinkMouseOver"}:
+                props.remove(child)
     return tx_body
 
 
@@ -4010,7 +4025,7 @@ def _set_placeholder_no_inherited_bullets(
     shape: ET.Element,
     item: TemplateElementSpec,
 ) -> None:
-    """Keep prose bullet-free while preserving explicit subtitle bullets.
+    """Keep prose bullet-free while preserving every explicit slide bullet.
 
     Every placeholder that carries authored prose inherits the slide master's
     ``bodyStyle`` bullet (``buChar`` plus a hanging indent) unless the paragraph
@@ -4025,10 +4040,7 @@ def _set_placeholder_no_inherited_bullets(
         if paragraph_props is None:
             paragraph_props = ET.Element(f"{{{DML_NS}}}pPr")
             paragraph.insert(0, paragraph_props)
-        _set_no_bullet_paragraph_properties(
-            paragraph_props,
-            replace_existing=item.placeholder == "body",
-        )
+        _set_no_bullet_paragraph_properties(paragraph_props)
 
 
 def _set_placeholder_theme_font_role(
@@ -4282,7 +4294,8 @@ def _apply_explicit_layout_structure(
     )
     states = _template_runtime_slides(extract_dir, specs, conversion_traces)
     states_by_slide = {state.spec.slide_num: state for state in states}
-    slide_size_emu = _presentation_slide_size_emu(extract_dir)
+    presentation_root = ET.parse(extract_dir / "ppt" / "presentation.xml").getroot()
+    slide_size_emu = _presentation_slide_size_emu(presentation_root)
 
     expected_backgrounds: dict[str, str | None] = {}
     expected_shape_rosters: dict[str, tuple[str, ...]] = {}
@@ -4584,7 +4597,7 @@ def _promote_common_chrome_shapes_to_masters(
                 "rels": _read_relationships(rels_path),
                 "root": root,
                 "shapes": _top_level_shapes_by_id(root),
-                "timing_shape_ids": _timing_shape_ids(root),
+                "local_shape_ids": _slide_local_shape_ids(root),
                 "tokens": _trace_chrome_shape_ids(trace_by_slide.get(slide_num)),
                 "tree": tree,
             }
@@ -4609,7 +4622,7 @@ def _promote_common_chrome_shapes_to_masters(
                 shape = state["shapes"].get(shape_id)
                 if shape is None:
                     continue
-                if shape_id in state["timing_shape_ids"]:
+                if shape_id in state["local_shape_ids"]:
                     continue
                 if not _shape_relationships_supported(shape, state["rels"]):
                     continue
@@ -5716,8 +5729,13 @@ def _ensure_notes_master(
                 break
             index += 1
         notes_master_path = extract_dir / selected_part
+        width_emu, height_emu = _presentation_slide_size_emu(presentation_root)
         notes_master_path.write_text(
-            create_notes_master_xml(primary_language),
+            create_notes_master_xml(
+                primary_language,
+                slide_width_emu=width_emu,
+                slide_height_emu=height_emu,
+            ),
             encoding='utf-8',
         )
 
@@ -5919,6 +5937,8 @@ def _build_sequence_targets(
     stagger: float,
     mixed_animation_offset: int,
     animation_rng: random.Random,
+    *,
+    trigger_shape_ids: dict[str, int] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     groups_value = slide_cfg.get('groups', {})
     if not isinstance(groups_value, dict):
@@ -5927,118 +5947,42 @@ def _build_sequence_targets(
     shape_ids_by_group = {
         svg_id: sid for sid, svg_id in anim_targets
     }
-    ordered: list[tuple[int, int, int, str, str, dict[str, Any]]] = []
-    # A group without a sidecar ``order`` follows the nearest listed group
-    # before it in SVG order (0 before the first one). Numbering unlisted
-    # groups by raw SVG index collided with explicit orders: a headline at
-    # index 2 landed behind the body block the author had numbered 1 and 2.
-    inherited_orders: list[int] = []
-    current_order = 0
-    for _sid, svg_id in anim_targets:
-        group_value = groups_cfg.get(svg_id, {})
-        explicit = [
-            cfg.get('order')
-            for _path, cfg in (
-                animation_group_effect_entries(group_value, path='')
-                if isinstance(group_value, dict) else []
-            )
-            if isinstance(cfg.get('order'), int)
-            and not isinstance(cfg.get('order'), bool)
-        ]
-        if explicit:
-            current_order = max(current_order, max(explicit))
-        inherited_orders.append(current_order)
-    for idx, (sid, svg_id) in enumerate(anim_targets):
-        group_value = groups_cfg.get(svg_id, {})
-        if not isinstance(group_value, dict):
-            raise ValueError(
-                f'animations.json group "{svg_id}" must be an object'
-            )
-        group_path = (
-            f'slides[{json.dumps(slide_name, ensure_ascii=False)}]'
-            f'.groups[{json.dumps(svg_id, ensure_ascii=False)}]'
-        )
-        effect_entries = animation_group_effect_entries(
-            group_value,
-            path=group_path,
-        )
-        for effect_idx, (effect_path, effect_cfg) in enumerate(effect_entries):
-            raw_effect = effect_cfg.get('effect')
-            if raw_effect is not None:
-                normalized_effect = normalize_animation_effect(
-                    raw_effect,
-                    allow_none=True,
-                    allow_modes=True,
-                )
-            else:
-                normalized_effect = None
-            if 'effect' in effect_cfg and normalized_effect is None:
-                continue
-            if animation is None and normalized_effect is None:
-                continue
-            order_value = effect_cfg.get('order')
-            order = order_value if order_value is not None else inherited_orders[idx]
-            if order_value is not None and (
-                isinstance(order, bool)
-                or not isinstance(order, int)
-                or order <= 0
-            ):
-                raise ValueError(
-                    f'animations.json {effect_path}.order must be '
-                    'a positive integer'
-                )
-            effect_entry = dict(effect_cfg)
-            effect_entry['_shape_id'] = sid
-            effect_entry['_effect'] = normalized_effect
-            effect_entry['_effect_raw'] = raw_effect
-            ordered.append(
-                (
-                    order,
-                    idx,
-                    effect_idx,
-                    svg_id,
-                    effect_path,
-                    effect_entry,
-                )
-            )
-
-    ordered.sort(key=lambda item: (item[0], item[1], item[2]))
+    if trigger_shape_ids:
+        shape_ids_by_group.update(trigger_shape_ids)
+    ordered = ordered_animation_effects(
+        [group_id for _, group_id in anim_targets], slide_name, groups_cfg, animation,
+    )
 
     seq_targets: list[dict[str, Any]] = []
     resolved_group_modes: list[str | None] = []
     main_sequence_count = 0
-    for seq_idx, (
-        _order,
-        _original_idx,
-        _effect_idx,
-        _svg_id,
-        effect_path,
-        group_cfg,
-    ) in enumerate(ordered):
-        shape_id = int(group_cfg['_shape_id'])
-        raw_effect = group_cfg.get('_effect')
+    for seq_idx, row in enumerate(ordered):
+        group_cfg = row.config
+        effect_path = row.path
+        shape_id = anim_targets[row.source_index][0]
+        raw_effect = row.effect if 'effect' in group_cfg else None
         resolved_group_modes.append(
             raw_effect if raw_effect in ('auto', 'mixed', 'random') else None
         )
         if raw_effect in ('auto', 'mixed', 'random'):
             effect = pick_animation_effect(
-                str(raw_effect), seq_idx, mixed_animation_offset, group_id=_svg_id,
+                str(raw_effect), seq_idx, mixed_animation_offset, group_id=row.group_id,
                 rng=animation_rng,
             )
             effect_options: dict[str, object] = {}
         else:
             effect = str(raw_effect or pick_animation_effect(
-                animation, seq_idx, mixed_animation_offset, group_id=_svg_id,
+                animation, seq_idx, mixed_animation_offset, group_id=row.group_id,
                 rng=animation_rng,
             ))
             request_effect = (
-                group_cfg.get('_effect_raw')
-                if group_cfg.get('_effect_raw') is not None
+                group_cfg.get('effect')
+                if group_cfg.get('effect') is not None
                 else effect
             )
             option_value = (
                 group_cfg.get('effect_options')
-                if group_cfg.get('_effect_raw') is not None
+                if group_cfg.get('effect') is not None
                 else animation_cfg.get('effect_options')
             )
             effect, effect_options = normalize_animation_effect_request(
@@ -6777,6 +6721,11 @@ def _install_source_embedded_fonts(
             else len(presentation_root)
         )
     presentation_root.insert(insertion_index, font_list)
+    if bundle.presentation_attributes is not None:
+        # The generated base deck may supply flags omitted by the source.
+        for name in FONT_PRESENTATION_ATTRIBUTES:
+            presentation_root.attrib.pop(name, None)
+        presentation_root.attrib.update(bundle.presentation_attributes)
     _write_xml_tree(presentation_path, presentation_tree)
     _write_xml_tree(presentation_rels_path, rels_tree)
 
@@ -6809,7 +6758,7 @@ def create_pptx_with_native_svg(
     use_native_shapes: bool = True,
     animation: str | None = None,
     animation_duration: float = 0.4,
-    animation_stagger: float = 0.5,
+    animation_stagger: float = 0.2,
     animation_trigger: str = 'after-previous',
     animation_config: dict[str, Any] | None = None,
     animation_cli_overrides: dict[str, bool] | None = None,
@@ -7053,20 +7002,12 @@ def create_pptx_with_native_svg(
         for pair in morph_pairs
     )
     morph_pairs_by_destination: dict[str, list[MorphPair]] = {}
-    morph_group_overrides_by_slide: dict[str, set[str]] = {}
+    morph_group_overrides_by_slide = morph_group_overrides(morph_pairs)
     for pair in morph_pairs:
         morph_pairs_by_destination.setdefault(
             pair.destination_slide,
             [],
         ).append(pair)
-        morph_group_overrides_by_slide.setdefault(
-            pair.source_slide,
-            set(),
-        ).add(pair.source_group_id)
-        morph_group_overrides_by_slide.setdefault(
-            pair.destination_slide,
-            set(),
-        ).add(pair.destination_group_id)
     morph_shape_ids: dict[tuple[str, str], int] = {}
     morph_preserved_slides: set[int] = set()
     if definition_svg_files and pptx_structure != "structured":
@@ -7137,6 +7078,26 @@ def create_pptx_with_native_svg(
     if use_native_shapes and pptx_structure == "structured":
         template_specs = parse_template_slides(svg_files)
         public_template_specs = template_specs[:public_slide_count]
+        if (
+            source_theme_xml_by_master is None
+            and source_theme_xml is None
+            and (theme_color_spec is None or theme_font_spec is None)
+            and template_replication_mode(resource_root / "templates") != "mirror"
+        ):
+            # Preview and project export share the same roster. Additional Masters
+            # clone the populated seed Theme, including its supplemental fonts.
+            from register_template import SpecParseError, read_template_identity
+
+            try:
+                colors, families = read_template_identity(resource_root / "templates")
+            except (OSError, SpecParseError) as exc:
+                raise TemplateStructureError(f"Cannot read template identity: {exc}") from exc
+            if theme_color_spec is None:
+                theme_color_spec = resolve_structured_colors(resource_root, svg_files, colors)
+            if theme_font_spec is None:
+                theme_font_spec = resolve_theme_fonts(
+                    resource_root, primary_language, svg_files=svg_files, template_families=families,
+                )
     elif use_native_shapes and pptx_structure == "preserve":
         if native_structure_contract is None:
             raise TemplateStructureError(
@@ -7743,9 +7704,7 @@ def create_pptx_with_native_svg(
                                     and trigger_shape.strip()
                                 ):
                                     trigger_group_ids.add(trigger_shape)
-                    explicit_animation_groups = frozenset(
-                        explicit_group_ids | trigger_group_ids
-                    )
+                    explicit_animation_groups = frozenset(explicit_group_ids)
                     if trigger_group_ids:
                         hyperlink_trigger_errors = trigger_shape_hyperlink_errors(
                             ET.parse(svg_path).getroot(),
@@ -7753,15 +7712,10 @@ def create_pptx_with_native_svg(
                         )
                         if hyperlink_trigger_errors:
                             raise ValueError('; '.join(hyperlink_trigger_errors))
-                    converter_group_overrides = (
-                        explicit_animation_groups
-                        | frozenset(
-                            morph_group_overrides_by_slide.get(
-                                svg_path.stem,
-                                set(),
-                            )
-                        )
-                    )
+                    morph_group_ids = morph_group_overrides_by_slide.get(svg_path.stem, set())
+                    target_ids_by_group: dict[str, list[int]] = {
+                        name: [] for name in trigger_group_ids | morph_group_ids
+                    }
                     (
                         slide_xml,
                         media_files_dict,
@@ -7782,7 +7736,8 @@ def create_pptx_with_native_svg(
                             image_quality=image_quality,
                             native_objects=native_objects,
                             package_parts=package_parts,
-                            animation_group_overrides=converter_group_overrides,
+                            animation_group_overrides=explicit_animation_groups,
+                            group_shape_ids=target_ids_by_group,
                             theme_font_spec=active_theme_font_spec,
                             theme_color_spec=active_theme_color_spec,
                             primary_language=primary_language,
@@ -7801,31 +7756,15 @@ def create_pptx_with_native_svg(
                             else structure_trace,
                         )
                     )
-                    morph_group_ids = morph_group_overrides_by_slide.get(
-                        svg_path.stem,
-                        set(),
-                    )
-                    if morph_group_ids:
-                        target_ids_by_group: dict[str, list[int]] = {}
-                        for shape_id, group_id in anim_targets:
-                            target_ids_by_group.setdefault(
-                                str(group_id),
-                                [],
-                            ).append(int(shape_id))
-                        for group_id in sorted(morph_group_ids):
-                            resolved_shape_ids = target_ids_by_group.get(
-                                group_id,
-                                [],
+                    for group_id, shape_ids in sorted(target_ids_by_group.items()):
+                        if len(shape_ids) != 1:
+                            kind = 'Morph target' if group_id in morph_group_ids else 'trigger_shape'
+                            raise ValueError(
+                                f'{kind} "{svg_path.stem}/{group_id}" must resolve to '
+                                'exactly one Slide-local PowerPoint shape'
                             )
-                            if len(resolved_shape_ids) != 1:
-                                raise ValueError(
-                                    f'Morph target "{svg_path.stem}/{group_id}" '
-                                    'must resolve to exactly one Slide-local '
-                                    'PowerPoint shape'
-                                )
-                            morph_shape_ids[
-                                (svg_path.stem, group_id)
-                            ] = resolved_shape_ids[0]
+                        if group_id in morph_group_ids:
+                            morph_shape_ids[(svg_path.stem, group_id)] = shape_ids[0]
                     # Order matters: OOXML schema requires <p:transition>
                     # to precede <p:timing> inside <p:sld>. Both use the same
                     # </p:sld> string-replace anchor, so transition must be
@@ -7880,6 +7819,7 @@ def create_pptx_with_native_svg(
                             slide_animation_stagger,
                             mixed_animation_offset,
                             animation_rng,
+                            trigger_shape_ids={name: target_ids_by_group[name][0] for name in trigger_group_ids},
                         )
                         seq_targets = _materialize_animation_sounds(
                             (
@@ -8297,6 +8237,15 @@ def create_pptx_with_native_svg(
                         raise RuntimeError(
                             f'Slide {slide_num} animation validation failed: {exc}'
                         ) from exc
+                    if audio_path and use_narration_timings and any(
+                        row.trigger == 'on-click' or row.trigger_shape_id is not None
+                        or after_effect_requires_click(row.after_effect)
+                        for row in resolved_animation.rows
+                    ):
+                        raise ValueError(
+                            f'{svg_stem}: recorded narration cannot use on-click animations '
+                            'or next-click after-effects. Choose automatic playback.'
+                        )
 
                 if conversion_trace is not None:
                     motion_summary = (
@@ -8723,14 +8672,26 @@ def create_pptx_with_native_svg(
                     f"PPTX structured package validation failed: {exc}"
                 ) from exc
         try:
-            validate_pptx_transition_package(
+            transitions = validate_pptx_transition_package(
                 temp_output_path,
                 require_use_timings=package_uses_timings,
+                check_sound_payloads=not roundtrip_export,
             )
         except ValueError as exc:
             raise RuntimeError(
                 f'PPTX transition package validation failed: {exc}'
             ) from exc
+        if kiosk and len(transitions) > 1 and not roundtrip_export:
+            for part, summary in transitions.items():
+                if summary.advance_after_ms is not None:
+                    continue
+                slide = ET.parse(extract_dir / part)
+                if not any(node.get('action') == SLIDE_JUMP_ACTION for node in slide.iter()):
+                    print(
+                        f"[KIOSK][WARNING] {part} has no automatic advance or slide jump. "
+                        "Add a navigation link or set --auto-advance.",
+                        file=sys.stderr,
+                    )
         try:
             validate_pptx_morph_pairs(
                 temp_output_path,
@@ -8745,6 +8706,7 @@ def create_pptx_with_native_svg(
                 temp_output_path,
                 require_supported_effects=True,
                 skip_slide_numbers=source_motion_slides,
+                check_sound_payloads=not roundtrip_export,
             )
         except ValueError as exc:
             raise RuntimeError(

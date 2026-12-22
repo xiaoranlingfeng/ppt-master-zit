@@ -27,11 +27,18 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from .paths import SKILL_DIR as _SKILL_DIR
-from .spec_blocks import SLIDE_HEADING_RE as _SLIDE_HEADING_RE
+from .spec_blocks import (
+    SLIDE_HEADING_RE as _SLIDE_HEADING_RE,
+    image_resource_rows,
+    page_count_bounds,
+    project_information,
+    template_spec_paths,
+)
 from .project_specs import (
     default_spec_lock_forbidden,
     parse_markdown_artifact,
     parse_spec_lock_artifact,
+    uses_compiled_lock,
     validate_project_artifacts,
 )
 from svg_to_pptx.pptx_package.template_structure import (
@@ -41,10 +48,10 @@ from svg_to_pptx.pptx_package.template_structure import (
 )
 from visualization_catalog import (
     LEGACY_STRUCTURE_INTENT_KIND,
-    VISUALIZATION_SVG_KIND,
     VisualizationCatalogError,
     VisualizationEntry,
     resolve_visualization_reference,
+    visualization_resolution_payload,
 )
 
 
@@ -165,34 +172,14 @@ def _page_image_filenames(
     )
     if section is None:
         return set(), set()
-    table_rows = [
-        [
-            cell.strip().replace(r"\|", "|")
-            for cell in re.split(r"(?<!\\)\|", line.strip().strip("|"))
-        ]
-        for line in str(section.get("body", "")).splitlines()
-        if line.strip().startswith("|") and line.strip().endswith("|")
-    ]
-    if not table_rows:
-        return set(), set()
-    header = {
-        name.casefold(): index
-        for index, name in enumerate(table_rows[0])
-    }
-    filename_index = header.get("filename")
-    purpose_index = header.get("purpose")
-    if filename_index is None or purpose_index is None:
-        return set(), set()
     assigned: set[str] = set()
     selected: set[str] = set()
-    for row in table_rows[1:]:
-        if len(row) <= max(filename_index, purpose_index):
-            continue
-        purpose = row[purpose_index]
+    for row in image_resource_rows(str(section.get("body", ""))):
+        purpose = row.get("Purpose", "")
         pages = {int(match.group(1)) for match in _PAGE_TOKEN_RE.finditer(purpose)}
         if not pages:
             continue
-        filename = row[filename_index].strip().strip("`")
+        filename = row.get("Filename", "")
         if not filename:
             continue
         basename = Path(filename).name
@@ -402,9 +389,9 @@ def _reference_payload(
     scope: str,
     display_path: str,
     same_context_edit_policy: str | None = None,
-) -> dict[str, str]:
+) -> dict[str, object]:
     """Describe one large reference without injecting its contents per page."""
-    payload = {
+    payload: dict[str, object] = {
         "kind": kind,
         "scope": scope,
         "path": display_path,
@@ -420,51 +407,28 @@ def _visualization_reference(
     value: str,
     *,
     allow_legacy_bare: bool,
-) -> tuple[dict[str, str] | None, Path | None, VisualizationEntry]:
-    """Resolve one live asset or one legacy intent-only Structure key."""
+) -> tuple[dict[str, object], VisualizationEntry]:
+    """Attach file tracking only to a file-backed visualization."""
     source_section = "page_charts" if allow_legacy_bare else "page_visualizations"
     try:
         entry = resolve_visualization_reference(
             value,
             allow_legacy_bare=allow_legacy_bare,
         )
+        payload = visualization_resolution_payload(entry)
     except VisualizationCatalogError as exc:
         raise PageContextError(
             f"{source_section} value {value!r} cannot resolve a visualization: {exc}"
         ) from exc
-    if entry.kind == LEGACY_STRUCTURE_INTENT_KIND:
-        if not allow_legacy_bare or entry.path is not None:
-            raise PageContextError(
-                f"{source_section} value {value!r} has an invalid legacy "
-                "Structure intent resolution"
-            )
-        return None, None, entry
-    if entry.kind != VISUALIZATION_SVG_KIND or entry.path is None:
-        raise PageContextError(
-            f"{source_section} value {value!r} resolves to unsupported kind "
-            f"{entry.kind!r}"
-        )
-    path = Path(entry.path).resolve()
-    try:
-        display_path = path.relative_to(_SKILL_DIR.resolve()).as_posix()
-    except ValueError as exc:
-        raise PageContextError(
-            f"{source_section} value {value!r} resolves outside the Skill: {path}"
-        ) from exc
-    payload = _reference_payload(
-        entry.kind,
-        path,
-        scope="skill",
-        display_path=display_path,
-    )
-    payload.update(
-        {
-            "reference": entry.reference,
-            "family": entry.family,
-            "key": entry.key,
-        }
-    )
-    return payload, path, entry
+    if entry.path is not None:
+        # Keep the file fields first so existing context digests remain stable.
+        payload = _reference_payload(
+            entry.kind,
+            entry.path,
+            scope="skill",
+            display_path=str(payload["path"]),
+        ) | payload
+    return payload, entry
 
 
 def build_page_context(project: str | Path, raw_page: str) -> PageContextResult:
@@ -478,10 +442,13 @@ def build_page_context(project: str | Path, raw_page: str) -> PageContextResult:
     for required in (lock_path, design_path):
         if not required.is_file():
             raise PageContextError(f"required artifact not found: {required.name}")
-    preflight_errors, _preflight_warnings = validate_project_artifacts(
-        project_path,
-        include_design=False,
-    )
+    try:
+        design = design_path.read_text(encoding="utf-8-sig")
+        preflight_errors, _ = validate_project_artifacts(
+            project_path, include_design=uses_compiled_lock(project_path, design),
+        )
+    except (OSError, ValueError) as exc:
+        raise PageContextError(str(exc)) from exc
     if preflight_errors:
         preview = "; ".join(preflight_errors[:8])
         suffix = (
@@ -499,16 +466,17 @@ def build_page_context(project: str | Path, raw_page: str) -> PageContextResult:
             report_duplicate_fields=True,
         )
         design_sections = parse_markdown_artifact(design_path)
+        info = project_information(design)
+        unrestricted = info.get("Outline Mode") == "unrestricted"
+        if "Page Count" in info and "Outline Mode" in info:
+            _, upper = page_count_bounds(info["Page Count"])
+            if upper is not None and page_number > upper:
+                raise PageContextError(f"{page} exceeds Page Count {info['Page Count']}")
     except (OSError, ValueError) as exc:
         raise PageContextError(str(exc)) from exc
     lock_sections = _section_index(lock_sections_raw)
-    part, brief = _slide_block(design_sections, page_number)
-    warnings: list[str] = []
-    rhythm_fields = _section_fields(lock_sections, "page_rhythm")
-    rhythm = rhythm_fields.get(page)
-    if rhythm is None:
-        rhythm = "dense"
-        warnings.append(f"page_rhythm has no {page}; using compatibility default dense")
+    part, brief = (None, "") if unrestricted else _slide_block(design_sections, page_number)
+    rhythm = _section_fields(lock_sections, "page_rhythm").get(page)
     visualization_value = _section_fields(
         lock_sections,
         "page_visualizations",
@@ -533,9 +501,8 @@ def build_page_context(project: str | Path, raw_page: str) -> PageContextResult:
         if prototype_path is not None
         else []
     )
-    table_assigned_filenames, assigned_filenames = _page_image_filenames(
-        design_sections,
-        page_number,
+    table_assigned_filenames, assigned_filenames = (
+        (set(), set()) if unrestricted else _page_image_filenames(design_sections, page_number)
     )
     locked_images = _section_fields(lock_sections, "images")
     resolved_filenames = (
@@ -558,7 +525,7 @@ def build_page_context(project: str | Path, raw_page: str) -> PageContextResult:
         resolved_filenames,
     )
     inputs = [lock_path, design_path]
-    reference_set: list[dict[str, str]] = [
+    reference_set: list[dict[str, object]] = [
         _reference_payload(
             "design-spec",
             design_path,
@@ -567,15 +534,14 @@ def build_page_context(project: str | Path, raw_page: str) -> PageContextResult:
             same_context_edit_policy="targeted-readback-and-rebind",
         ),
     ]
-    template_design_path = project_path / "templates" / "design_spec.md"
-    if template_design_path.is_file():
+    for template_design_path in template_spec_paths(project_path / "templates"):
         inputs.append(template_design_path)
         reference_set.append(
             _reference_payload(
                 "template-design-spec",
                 template_design_path,
                 scope="project",
-                display_path="templates/design_spec.md",
+                display_path=_relative_project_path(project_path, template_design_path),
             )
         )
     if prototype_path is not None:
@@ -595,20 +561,21 @@ def build_page_context(project: str | Path, raw_page: str) -> PageContextResult:
         else legacy_chart_key
     )
     if selected_visualization is not None:
-        visualization_reference, visualization_path, visualization_entry = (
-            _visualization_reference(
-                selected_visualization,
-                allow_legacy_bare=visualization_value is None,
-            )
+        visualization_reference, visualization_entry = _visualization_reference(
+            selected_visualization,
+            allow_legacy_bare=visualization_value is None,
         )
-        if visualization_path is not None and visualization_reference is not None:
-            inputs.append(visualization_path)
+        if visualization_entry.path is not None:
+            inputs.append(visualization_entry.path)
+        if visualization_entry.kind != LEGACY_STRUCTURE_INTENT_KIND:
             reference_set.append(visualization_reference)
     mode_fields = _section_fields(lock_sections, "mode")
     visual_style_fields = _section_fields(lock_sections, "visual_style")
     # Each on-demand projection includes bounded lock anchors; large reference
     # payloads stay outside it and are represented by reference_set.
     global_context = {
+        "project": _section_fields(lock_sections, "project"),
+        "required_coverage": info.get("Required Coverage"),
         "communication": _section_fields(lock_sections, "communication"),
         "canvas": _section_fields(lock_sections, "canvas"),
         "mode": mode_fields.get("mode"),
@@ -631,19 +598,15 @@ def build_page_context(project: str | Path, raw_page: str) -> PageContextResult:
     current_page: dict[str, object] = {
         "part": part,
         "brief_markdown": brief,
-        "rhythm": rhythm,
         "image_selection": image_selection,
     }
-    if (
-        visualization_entry is not None
-        and visualization_entry.kind == VISUALIZATION_SVG_KIND
-    ):
-        current_page["visualization"] = visualization_entry.reference
-    elif (
-        visualization_entry is not None
-        and visualization_entry.kind == LEGACY_STRUCTURE_INTENT_KIND
-    ):
-        current_page["structure_intent"] = visualization_entry.key
+    if rhythm is not None:
+        current_page["rhythm"] = rhythm
+    if visualization_entry is not None:
+        if visualization_entry.kind == LEGACY_STRUCTURE_INTENT_KIND:
+            current_page["structure_intent"] = visualization_entry.key
+        else:
+            current_page["visualization"] = visualization_entry.reference
     if legacy_chart_key is not None:
         current_page["chart"] = legacy_chart_key
     if selected_images:
@@ -662,8 +625,6 @@ def build_page_context(project: str | Path, raw_page: str) -> PageContextResult:
         "page_context": current_page,
         "reference_set": reference_set,
     }
-    if warnings:
-        context["warnings"] = warnings
     unique_inputs = tuple(dict.fromkeys(path.resolve() for path in inputs))
     return PageContextResult(
         project_path=project_path,

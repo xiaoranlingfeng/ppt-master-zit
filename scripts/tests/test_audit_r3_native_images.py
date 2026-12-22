@@ -27,6 +27,43 @@ from svg_to_pptx.native_objects.chart_xml import _chart_xml  # noqa: E402
 
 
 class OpaqueImageDerivativeTests(unittest.TestCase):
+    def test_alpha_weighted_contrast_and_blur_ignore_hidden_rgb(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            images = project / "images"
+            images.mkdir()
+            for operation, value in (("--contrast", "2"), ("--blur", "5")):
+                visible = []
+                for background in (0, 255):
+                    source = images / "source.png"
+                    output = images / f"{operation[2:]}{background}.png"
+                    with Image.new("RGBA", (31, 31), (background,) * 3 + (0,)) as image:
+                        image.paste((128, 128, 128, 255), (10, 10, 21, 21))
+                        image.save(source)
+                        mask = image.getchannel("A").tobytes()
+                    self.assertEqual(image_treat.main([
+                        str(project), source.name, "--output", output.name, operation, value,
+                    ]), 0)
+                    with Image.open(output) as result:
+                        self.assertEqual(result.getchannel("A").tobytes(), mask)
+                        visible.append(result.crop((10, 10, 21, 21)).tobytes())
+                        self.assertAlmostEqual(result.getpixel((10, 10))[0], 128, delta=4)
+                self.assertEqual(*visible)
+
+    def test_identity_jpeg_fit_preserves_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            images = project / "images"
+            images.mkdir()
+            source = images / "photo.jpg"
+            with Image.new("RGB", (13, 9), "red") as image:
+                image.save(source, quality=99)
+            for name, args in (("fit.jpg", []), ("changed.jpg", ["--brightness", "0.5"])):
+                self.assertEqual(image_treat.main([
+                    str(project), source.name, "--output", name, "--fit", "64x40", *args,
+                ]), 0)
+                self.assertEqual((images / name).read_bytes() == source.read_bytes(), not args)
+
     def _derive(self, image: Image.Image, *, transparent: bool) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             project = Path(tmp)
@@ -368,7 +405,7 @@ class NativeTableMixedRunAuditTests(unittest.TestCase):
         }
         root = ET.fromstring(
             '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720">'
-            '<g id="table" data-pptx-replace-with="table">'
+            '<g id="table" data-pptx-replace-with="table" data-pptx-bounds="100 100 600 100">'
             '<metadata type="application/json"/>'
             '<rect x="100" y="100" width="600" height="100" fill="none" stroke="#000000"/>'
             '<line x1="400" y1="100" x2="400" y2="200" stroke="#000000"/>'
@@ -409,9 +446,8 @@ class NativeTableMixedRunAuditTests(unittest.TestCase):
         return output, results[-1]
 
     def test_a06_mixed_runs_pass_stamp_checker_and_native_export_at_any_length(self) -> None:
-        import tempfile
-        import zipfile
-        from xml.etree import ElementTree as ET
+        from pptx_to_svg.color_resolver import ColorPalette, resolve_solid_fill_color
+        from pptx_to_svg.ooxml_loader import OoxmlPackage
 
         ns = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main"}
         with tempfile.TemporaryDirectory() as tmp:
@@ -422,16 +458,17 @@ class NativeTableMixedRunAuditTests(unittest.TestCase):
                         Path(tmp) / str(length), self._table_svg(red_text)
                     )
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    with zipfile.ZipFile(output) as package:
-                        slide = ET.fromstring(package.read("ppt/slides/slide1.xml"))
-                    cell = slide.find(".//a:tbl/a:tr/a:tc", ns)
+                    with OoxmlPackage(output) as package:
+                        slide = next(package.iter_slides())
+                        palette = ColorPalette(slide.master, package.resolve_theme(slide.master))
+                    cell = slide.part.xml.find(".//a:tbl/a:tr/a:tc", ns)
                     self.assertIsNotNone(cell)
                     actual = [
                         (run.find("a:t", ns).text, run.find("a:rPr", ns).get("b"),
-                         run.find("a:rPr/a:solidFill/a:srgbClr", ns).get("val"))
+                         resolve_solid_fill_color(run.find("a:rPr/a:solidFill", ns), palette)[0])
                         for run in cell.findall(".//a:r", ns)
                     ]
-                    self.assertEqual(actual, [("AAA", "0", "000000"), (red_text, "1", "FF0000")])
+                    self.assertEqual(actual, [("AAA", "0", "#000000"), (red_text, "1", "#FF0000")])
 
     def test_a06_missing_minority_bold_or_color_still_blocks_native_export(self) -> None:
         import tempfile

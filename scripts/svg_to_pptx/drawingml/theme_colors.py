@@ -3,15 +3,27 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from .utils import parse_hex_color
+from project_management.project_specs import parse_spec_lock
+from slide_roster import discover_slide_svgs
+
+from ..canvas_contract import parse_project_viewbox
+from .theme_fonts import _iter_theme_runs
+from .utils import (
+    _extract_inheritable_styles,
+    parse_hex_color,
+    parse_inline_style,
+    parse_opacity,
+    parse_svg_color,
+    parse_svg_length,
+)
 
 
 DML_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
-_LOCK_ROW_RE = re.compile(r"^-\s+([A-Za-z0-9_]+)\s*:\s*(.+?)\s*$")
 _SRGB_PAIR_RE = re.compile(
     r"<a:srgbClr\b(?P<attrs>[^>]*?)(?<!/)>(?P<body>.*?)</a:srgbClr>",
     re.DOTALL,
@@ -33,37 +45,48 @@ _OFFICE_DEFAULTS = {
     "hlink": "0000FF",
     "folHlink": "800080",
 }
+_SECONDARY_BG_ROLES = ("secondary_bg", "bg_secondary", "secondary_background")
+_SECONDARY_TEXT_ROLES = ("text_secondary", "secondary_text")
+_BORDER_ROLES = ("border", "divider")
 _ROLE_SLOTS = {
     "bg": "lt1",
     "background": "lt1",
     "master_bg": "lt1",
-    "secondary_bg": "lt2",
-    "bg_secondary": "lt2",
+    **dict.fromkeys(_SECONDARY_BG_ROLES, "lt2"),
     "text": "dk1",
     "body_text": "dk1",
-    "text_secondary": "dk2",
+    **dict.fromkeys(_SECONDARY_TEXT_ROLES, "dk2"),
     "primary": "accent1",
     "accent": "accent2",
     "secondary_accent": "accent3",
-    "border": "accent4",
+    **dict.fromkeys(_BORDER_ROLES, "accent4"),
+}
+_ACCENT_ROLES = ("primary", "accent", "secondary_accent", "border", "accent5", "accent6")
+_SLOT_ROLES = {
+    "lt1": "bg", "dk1": "text", "lt2": "secondary_bg", "dk2": "secondary_text",
+    **{f"accent{i}": key for i, key in enumerate(_ACCENT_ROLES, 1)},
+}
+_TEMPLATE_ROLES = {
+    "paper": "bg", "surface": "secondary_bg", "ink": "text", "primary_text": "text",
+    "muted_text": "secondary_text", "rule": "border",
 }
 _USAGE_ROLE_ORDER = {
     "background": (
-        "bg", "background", "master_bg", "secondary_bg", "bg_secondary",
+        "bg", "background", "master_bg", *_SECONDARY_BG_ROLES,
         "primary", "accent", "secondary_accent",
     ),
     "fill": (
         "primary", "accent", "secondary_accent", "bg", "background",
-        "master_bg", "secondary_bg", "bg_secondary", "text", "body_text",
-        "text_secondary", "border",
+        "master_bg", *_SECONDARY_BG_ROLES, "text", "body_text",
+        *_SECONDARY_TEXT_ROLES, *_BORDER_ROLES,
     ),
     "text": (
-        "text", "body_text", "text_secondary", "primary", "accent",
+        "text", "body_text", *_SECONDARY_TEXT_ROLES, "primary", "accent",
         "secondary_accent",
     ),
     "stroke": (
-        "border", "primary", "accent", "secondary_accent", "text",
-        "body_text", "text_secondary",
+        *_BORDER_ROLES, "primary", "accent", "secondary_accent", "text",
+        "body_text", *_SECONDARY_TEXT_ROLES,
     ),
     "chart": ("primary", "accent", "secondary_accent"),
 }
@@ -84,7 +107,7 @@ class ThemeColorError(RuntimeError):
 
 @dataclass(frozen=True)
 class ThemeColorSpec:
-    """PowerPoint color scheme derived from one project's color lock."""
+    """PowerPoint color scheme derived from locked or observed project colors."""
 
     slots: dict[str, str]
     roles: dict[str, str]
@@ -123,22 +146,16 @@ def _extra_role_usages(role: str) -> frozenset[str]:
 
 def _color_rows(lock_path: Path) -> dict[str, str]:
     rows: dict[str, str] = {}
-    current_section: str | None = None
     try:
-        lines = lock_path.read_text(encoding="utf-8").splitlines()
-    except OSError as exc:
+        colors = parse_spec_lock(lock_path).get("colors")
+    except (OSError, ValueError) as exc:
         raise ThemeColorError(f"Cannot read {lock_path}: {exc}") from exc
-    for raw_line in lines:
-        line = raw_line.strip()
-        if line.startswith("## "):
-            current_section = line[3:].strip()
+    if colors is None:
+        return rows
+    palette = {key: value for key, value in colors.items() if not key.startswith("image_rendering")}
+    for key, raw_color in palette.items():
+        if not raw_color:
             continue
-        if current_section != "colors":
-            continue
-        match = _LOCK_ROW_RE.fullmatch(line)
-        if not match:
-            continue
-        raw_color = match.group(2).strip()
         if (
             len(raw_color) >= 2
             and raw_color[0] == raw_color[-1]
@@ -147,7 +164,9 @@ def _color_rows(lock_path: Path) -> dict[str, str]:
             raw_color = raw_color[1:-1].strip()
         color = parse_hex_color(raw_color)
         if color is not None:
-            rows[match.group(1)] = color
+            rows[key] = color
+    if not rows and (palette or not colors.get("image_rendering")):
+        raise ThemeColorError("spec_lock.md colors has no valid colors; supply #RRGGBB values or omit the section")
     return rows
 
 
@@ -163,7 +182,12 @@ def load_theme_color_spec(project_path: Path) -> ThemeColorSpec | None:
     roles = _color_rows(lock_path)
     if not roles:
         return None
+    theme = _theme_from_roles(roles)
+    _ensure_link_contrast(theme.slots)
+    return theme
 
+
+def _theme_from_roles(roles: dict[str, str]) -> ThemeColorSpec:
     extra_roles = tuple(
         key
         for key, color in roles.items()
@@ -186,10 +210,10 @@ def load_theme_color_spec(project_path: Path) -> ThemeColorSpec | None:
         ),
         "lt2": _first_color(
             roles,
-            "secondary_bg", "bg_secondary", "bg", "background", "master_bg",
+            *_SECONDARY_BG_ROLES, "bg", "background", "master_bg",
             default=slots["lt2"],
         ),
-        "dk2": _first_color(roles, "text_secondary", "text", default=slots["dk2"]),
+        "dk2": _first_color(roles, *_SECONDARY_TEXT_ROLES, "text", default=slots["dk2"]),
         "accent1": _first_color(roles, "primary", "accent", default=slots["accent1"]),
         "accent2": _first_color(
             roles,
@@ -197,7 +221,7 @@ def load_theme_color_spec(project_path: Path) -> ThemeColorSpec | None:
             default=slots["accent2"],
         ),
         "accent3": _first_color(roles, "secondary_accent", "accent", default=slots["accent3"]),
-        "accent4": _first_color(roles, "border", "primary", default=slots["accent4"]),
+        "accent4": _first_color(roles, *_BORDER_ROLES, "primary", default=slots["accent4"]),
         "hlink": _first_color(roles, "accent", "primary", default=slots["hlink"]),
         "folHlink": _first_color(roles, "secondary_accent", "accent", default=slots["folHlink"]),
     })
@@ -209,6 +233,201 @@ def load_theme_color_spec(project_path: Path) -> ThemeColorSpec | None:
         role_slots=role_slots,
         extra_roles=extra_roles,
     )
+
+
+def _observe_shape_colors(
+    root: ET.Element,
+    backgrounds: Counter[str],
+    fills: Counter[str],
+    strokes: Counter[str],
+) -> None:
+    """Count visible solid paints, separating full-canvas backgrounds."""
+    width, height = parse_project_viewbox(root.get("viewBox")).pixel_dimensions
+
+    def walk(node: ET.Element, inherited: dict[str, str]) -> None:
+        tag = node.tag.rsplit("}", 1)[-1]
+        inline = parse_inline_style(node.get("style"))
+        if inline.get("display", node.get("display")) == "none":
+            return
+        if parse_opacity(inline.get("opacity", node.get("opacity")), allow_percentage=True) == 0:
+            return
+        style = {**inherited, **_extract_inheritable_styles(node)}
+        style["visibility"] = inline.get("visibility", node.get("visibility", inherited.get("visibility", "")))
+        if tag in {"g", "a", "svg", "switch"}:
+            for child in node:
+                walk(child, style)
+            return
+        if tag not in {"rect", "circle", "ellipse", "path", "polygon", "polyline", "line"}:
+            return
+        if style["visibility"] in {"hidden", "collapse"}:
+            return
+        background = (
+            tag == "rect"
+            and parse_svg_length(node.get("x"), percent_base=width) == 0
+            and parse_svg_length(node.get("y"), percent_base=height) == 0
+            and parse_svg_length(node.get("width"), percent_base=width) == width
+            and parse_svg_length(node.get("height"), percent_base=height) == height
+        )
+        for key, counts in (("fill", backgrounds if background else fills), ("stroke", strokes)):
+            if key == "fill" and tag == "line":
+                continue
+            color, alpha = parse_svg_color(style.get(key, ""))
+            if color and alpha and parse_opacity(style.get(f"{key}-opacity"), allow_percentage=True):
+                counts[color] += 1
+
+    walk(root, {})
+
+
+def _mix(color: str, target: str, fraction: float) -> str:
+    """Interpolate an unobserved theme slot between two sampled RGB colors."""
+    return "".join(
+        f"{round(start + (end - start) * fraction):02X}"
+        for start, end in zip(bytes.fromhex(color), bytes.fromhex(target))
+    )
+
+
+def _contrast_ratio(hex_a: str, hex_b: str) -> float:
+    """Return the WCAG 2.1 contrast ratio of two sRGB colors."""
+    # Native tables also consume theme colors. Defer the import to avoid a cycle.
+    from ..native_objects.marker_common import _relative_luminance
+
+    a = _relative_luminance(hex_a.lstrip("#")) + 0.05
+    b = _relative_luminance(hex_b.lstrip("#")) + 0.05
+    return max(a, b) / min(a, b)
+
+
+def _readable_ink(paper: str, candidates: list[str]) -> str:
+    """Prefer a sampled text color, then choose a contrasting neutral."""
+    for minimum in (4.5, 3.0):
+        for color in candidates:
+            if _contrast_ratio(color, paper) >= minimum:
+                return color
+    return max(("1A1A1A", "FFFFFF"), key=lambda color: _contrast_ratio(color, paper))
+
+
+def _readable_tint(base: str, target: str, percent: int, against: tuple[str, ...]) -> str:
+    """Keep as much of the proposed tint as contrast on every surface allows."""
+    for step in range(percent, 0, -1):
+        color = _mix(base, target, step / 100)
+        if all(_contrast_ratio(color, other) >= 4.5 for other in against):
+            return color
+    return base
+
+
+def _ensure_link_contrast(slots: dict[str, str]) -> None:
+    """Keep legible links, then try another accent or shade toward readable ink."""
+    paper = slots["lt1"]
+    accents = [slots[f"accent{index}"] for index in range(1, 7)]
+    for key in ("hlink", "folHlink"):
+        link = slots[key]
+        if _contrast_ratio(link, paper) >= 3.0:
+            continue
+        # Even an explicitly declared text color can be too faint.
+        ink = _readable_ink(paper, [slots["dk1"]])
+        shades = [_mix(link, ink, step / 10) for step in range(1, 10)]
+        slots[key] = next(
+            (color for color in accents + shades if _contrast_ratio(color, paper) >= 3.0),
+            ink,
+        )
+
+
+def _observed_roles(
+    svg_files: list[Path], *, exclude_shifted: bool, paper: str | None = None,
+) -> dict[str, str]:
+    """Sample only the pages and Layout prototypes entering this export."""
+    backgrounds: Counter[str] = Counter()
+    body: Counter[str] = Counter()
+    titles: Counter[str] = Counter()
+    fills: Counter[str] = Counter()
+    strokes: Counter[str] = Counter()
+    for page in svg_files:
+        try:
+            root = ET.parse(page).getroot()
+            _observe_shape_colors(root, backgrounds, fills, strokes)
+            for run in _iter_theme_runs(root, exclude_shifted=exclude_shifted):
+                color = parse_hex_color(run.style.get("fill", "#000000"))
+                if color:
+                    (titles if run.role == "title" else body)[color] += run.chars
+        except (OSError, ET.ParseError, ValueError) as exc:
+            raise ThemeColorError(f"Cannot infer theme colors from {page}: {exc}") from exc
+
+    if paper is None:
+        paper = backgrounds.most_common(1)[0][0] if backgrounds else _OFFICE_DEFAULTS["lt1"]
+    text = [color for color, _ in (body + titles).most_common()]
+    roles = {"bg": paper, "text": _readable_ink(paper, text)}
+    # Tie order is SVG paint order. Favor independent fills before title
+    # colors, strokes and secondary text. Never promote a paper or ink twice.
+    accents = dict.fromkeys(
+        color for counts in (fills, titles, strokes, body)
+        for color, _ in counts.most_common() if color not in roles.values()
+    )
+    distinct = [color for color in accents if _contrast_ratio(color, paper) >= 1.8]
+    roles.update(zip(_ACCENT_ROLES, distinct or accents))
+    return roles
+
+
+def _complete_theme(roles: dict[str, str]) -> ThemeColorSpec:
+    theme = _theme_from_roles(roles)
+    if roles:
+        # Complete sparse palettes with tints and shades of the sampled ink
+        # and primary paint. Only exact observations may retheme a shape.
+        slots = theme.slots
+        paper, ink = slots["lt1"], slots["dk1"]
+        primary = roles.get("primary", _mix(ink, paper, 0.2))
+        if "secondary_bg" not in roles:
+            # A 10% surface tint can make even the primary ink illegible.
+            slots["lt2"] = _readable_tint(paper, ink, 10, (ink,))
+        if "secondary_text" not in roles:
+            slots["dk2"] = _readable_tint(ink, paper, 30, (paper, slots["lt2"]))
+        for index, key in enumerate(_ACCENT_ROLES):
+            target = ink if index % 2 else paper
+            slots[f"accent{index + 1}"] = roles.get(key) or _mix(primary, target, index * 0.12)
+        slots["hlink"] = slots["accent1"]
+        slots["folHlink"] = slots["accent2"]
+        _ensure_link_contrast(slots)
+    return theme
+
+
+def resolve_project_colors(project_path: Path, *, exclude_shifted: bool = False) -> ThemeColorSpec:
+    """Keep each declared role and fill open slots from finished flat SVGs."""
+    lock = project_path / "spec_lock.md"
+    locked = _color_rows(lock) if lock.is_file() else {}
+    pages = discover_slide_svgs(project_path / "svg_output")
+    return _merge_theme_roles(locked, pages, exclude_shifted=exclude_shifted)
+
+
+def resolve_structured_colors(
+    project_path: Path, svg_files: list[Path], template_colors: dict[str, str],
+) -> ThemeColorSpec:
+    """Prefer locked roles, then named palette colors, then observed SVG paint."""
+    lock = project_path / "spec_lock.md"
+    locked = _color_rows(lock) if lock.is_file() else {}
+    return _merge_theme_roles(locked or template_colors, svg_files, exclude_shifted=True)
+
+
+def _merge_theme_roles(
+    declared: dict[str, str], svg_files: list[Path], *, exclude_shifted: bool,
+) -> ThemeColorSpec:
+    """Reserve named slots before assigning unused paints to the remaining accents."""
+    roles = {}
+    named = []
+    for role, color in declared.items():
+        slot = _ROLE_SLOTS.get(role, role)
+        key = _SLOT_ROLES.get(slot) or _TEMPLATE_ROLES.get(role)
+        if key:
+            roles.setdefault(key, color)
+        else:
+            named.append(color)
+
+    observed = _observed_roles(svg_files, exclude_shifted=exclude_shifted, paper=roles.get("bg"))
+    for key in ("bg", "text"):
+        roles.setdefault(key, observed[key])
+    # Free-form Deck palettes often name swatches instead of numbering accents.
+    candidates = named + [observed[key] for key in _ACCENT_ROLES if key in observed]
+    unused = [color for color in dict.fromkeys(candidates) if color not in roles.values()]
+    free_roles = [key for key in _ACCENT_ROLES if key not in roles]
+    roles.update(zip(free_roles, unused))
+    return _complete_theme(roles)
 
 
 def color_node_xml(

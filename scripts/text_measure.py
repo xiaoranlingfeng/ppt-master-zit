@@ -9,7 +9,7 @@ Examples:
     python3 scripts/text_measure.py measure "Editable text" --size 22
     python3 scripts/text_measure.py calibrate projects/example --outline
 Dependencies:
-    Standard library and PPT Master sibling modules
+    Standard library and PPT Master sibling modules. Optional fc-match for preview diagnostics.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ import html
 import json
 import math
 import re
+import subprocess
 import sys
 import unicodedata
 from datetime import datetime, timezone
@@ -32,8 +33,12 @@ if str(_SCRIPTS_DIR) not in sys.path:
 
 from console_encoding import configure_utf8_stdio, read_utf8_stdin  # noqa: E402
 from project_specs import parse_markdown_artifact, parse_spec_lock  # noqa: E402
-from svg_to_pptx.drawingml.elements import estimate_single_line_text_frame_width  # noqa: E402
-from svg_to_pptx.drawingml.utils import split_project_text_clusters  # noqa: E402
+from svg_to_pptx.drawingml.elements import (  # noqa: E402
+    _monospace_advance_em, estimate_single_line_text_frame_width,
+)
+from svg_to_pptx.drawingml.utils import (  # noqa: E402
+    get_font_advances, is_cjk_char, parse_font_family, split_project_text_clusters,
+)
 
 
 _CLOSING_PUNCTUATION = frozenset(',.;:!?)]}、，。；：！？）》」』】”’،؛؟')
@@ -218,16 +223,17 @@ def _last_base_char(text: str) -> str:
     return ''
 
 
-def _lexical_units(text: str) -> list[str]:
+def _lexical_units(text: str, *, preserve_space: bool = False) -> list[str]:
     """Split a paragraph while keeping space-delimited runs atomic and unspaced scripts breakable."""
-    clusters = split_project_text_clusters(_normalize_wrap_whitespace(text))
+    text = re.sub(r'[\t\r\n]', ' ', text) if preserve_space else _normalize_wrap_whitespace(text)
+    clusters = split_project_text_clusters(text)
     units: list[str] = []
-    pending_space = False
+    pending_spaces = 0
     index = 0
     while index < len(clusters):
         cluster = clusters[index]
         if cluster == ' ':
-            pending_space = bool(units)
+            pending_spaces += 1
             index += 1
             continue
 
@@ -248,15 +254,16 @@ def _lexical_units(text: str) -> list[str]:
                     break
                 end += 1
 
-        prefix = ' ' if pending_space else ''
-        units.append(prefix + ''.join(clusters[index:end]))
-        pending_space = False
+        units.append(' ' * pending_spaces + ''.join(clusters[index:end]))
+        pending_spaces = 0
         index = end
+    if units and pending_spaces:
+        units[-1] += ' ' * pending_spaces
     return units
 
 
-def _protected_units(text: str) -> list[str]:
-    units = _lexical_units(text)
+def _protected_units(text: str, *, preserve_space: bool = False) -> list[str]:
+    units = _lexical_units(text, preserve_space=preserve_space)
     groups: list[list[str]] = []
     last_visible: list[str] = []
     prev_glues_right = False
@@ -302,7 +309,9 @@ def _protected_units(text: str) -> list[str]:
 
 
 def _joined_units(units: list[str], start: int, end: int) -> str:
-    return ''.join(units[start:end]).lstrip(' ')
+    # Drop only spaces consumed by a soft break, never preserved indentation.
+    line = ''.join(units[start:end])
+    return line.lstrip(' ') if start else line
 
 
 def _preferred_break_after(text: str) -> bool:
@@ -334,13 +343,21 @@ def wrap_text(
         letter_spacing=letter_spacing,
         include_headroom=include_headroom,
     )
-    units = _protected_units(text)
-    if not units:
-        return [''], [0.0], []
+    lines, widths, oversized = [], [], []
+    for _, line, width in _wrap_units(_protected_units(text), max_width, lambda _, s: measure_text(s, **style)):
+        lines.append(line)
+        widths.append(width)
+        if line and width > max_width:
+            oversized.append((line, width))
+    return lines, widths, oversized
 
-    lines: list[str] = []
-    widths: list[float] = []
-    oversized: list[tuple[str, float]] = []
+
+def _wrap_units(units, max_width, measure):
+    """Yield the start unit, text and measured width, preserving oversized units intact."""
+    if not units:
+        yield 0, '', 0.0
+        return
+
     start = 0
     while start < len(units):
         fit_widths: dict[int, float] = {}
@@ -349,7 +366,7 @@ def wrap_text(
         while end < len(units):
             candidate_end = end + 1
             candidate = _joined_units(units, start, candidate_end)
-            candidate_width = measure_text(candidate, **style)
+            candidate_width = measure(start, candidate)
             if candidate_width > max_width:
                 break
             fit_widths[candidate_end] = candidate_width
@@ -358,17 +375,11 @@ def wrap_text(
             end = candidate_end
 
         if end == len(units):
-            line = _joined_units(units, start, end)
-            lines.append(line)
-            widths.append(fit_widths[end])
+            yield start, _joined_units(units, start, end), fit_widths[end]
             break
 
         if end == start:
-            unit = units[start].lstrip(' ')
-            unit_width = measure_text(unit, **style)
-            lines.append(unit)
-            widths.append(unit_width)
-            oversized.append((unit, unit_width))
+            yield start, candidate, candidate_width
             start += 1
             continue
 
@@ -379,10 +390,20 @@ def wrap_text(
             >= fit_widths[end] * _PREFERRED_BREAK_MIN_FILL - 1e-6
         ):
             line_end = preferred_end
-        lines.append(_joined_units(units, start, line_end))
-        widths.append(fit_widths[line_end])
+        yield start, _joined_units(units, start, line_end), fit_widths[line_end]
         start = line_end
-    return lines, widths, oversized
+
+
+def _validate_unbreakable_width(line, runs, max_width):
+    """Reject a protected unit only when its unpadded advance clearly exceeds the box."""
+    raw = estimate_single_line_text_frame_width(runs, include_headroom=False)
+    if raw > max_width + max(1.0, 0.05 * max_width):
+        token = line if len(line) <= 60 else line[:57] + '...'
+        raise ValueError(
+            f'Unbreakable token {token!r} requires {raw:.2f}px without headroom, '
+            f'but only {max_width:.2f}px is available (overflow {raw - max_width:.2f}px). '
+            'Widen the text box or reflow the content with an explicit break.'
+        )
 
 
 def _render_wrapped_svg(lines: list[str], *, x: float, dy: float, y: float | None) -> str:
@@ -464,16 +485,18 @@ def _roles_from_spec_lock(
             ) from exc
         family = rows.get(f'{role}_family', '')
         if not family:
-            display_role = 'title' in role or 'numeral' in role
+            display_role = (
+                'title' in role
+                or 'numeral' in role
+                or role in {'cover', 'chapter'}
+            )
             fallback = 'title_family' if display_role else 'body_family'
             family = rows.get(fallback, '') or rows.get('font_family', '')
-            if fallbacks is not None:
+            if family and fallbacks is not None:
                 fallbacks[role] = fallback
-        if not family:
-            raise ValueError(
-                f'spec_lock.md typography role {role!r} has no resolvable font family'
-            )
-        roles[role] = (family, size)
+        # Size-only locks leave the face open until an explicit --role is supplied.
+        if family:
+            roles[role] = (family, size)
     return roles
 
 
@@ -684,6 +707,108 @@ def _calibration_payload(
     }
 
 
+def _preview_face(target: str, weight: str, characters: set[str]) -> dict:
+    """Check the matched face's own coverage before any glyph fallback."""
+    pattern = target + (':weight=bold' if weight == 'bold' else '')
+    try:
+        result = subprocess.run(
+            ['fc-match', '-f', '%{family}\n%{charset}', '--', pattern],
+            capture_output=True, check=True, timeout=3, encoding='utf-8',
+        )
+        families, charset = result.stdout.split('\n', 1)
+        if not families or not charset.strip():
+            raise ValueError('incomplete fc-match output')
+        aliases = families.split(',')
+        matched = next((f for f in aliases if f.casefold() == target.casefold()), None)
+        missing = set(characters)
+        for item in charset.split():
+            if not missing:
+                break
+            first, _, last = item.partition('-')
+            start, end = int(first, 16), int(last or first, 16)
+            missing = {ch for ch in missing if not start <= ord(ch) <= end}
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {'preview': None, 'substituted': None, 'missing_glyphs': None}
+    return {
+        'preview': matched or aliases[0],
+        'substituted': matched is None,
+        'missing_glyphs': sorted(missing),
+    }
+
+
+def _digit_diagnostics(family: str, weight: str, target: str) -> dict:
+    """Keep proportional widths separate from known old-style figure shapes."""
+    fixed = _monospace_advance_em({'font_family': family})
+    advances = get_font_advances(family, weight)
+    if fixed is not None:
+        source, widths = 'fixed-pitch', [fixed]
+    elif advances:
+        source = 'bundled'
+        widths = sorted({advances[d] for d in _CALIBRATION_DIGITS_SAMPLE})
+    else:
+        source, widths = 'heuristic', []
+    return {
+        'advance_source': source,
+        'digit_widths_em': widths,
+        'old_style_numerals': target.casefold() == 'georgia',
+    }
+
+
+def _font_diagnostics(roles: dict, samples: list[str]) -> list[dict]:
+    """Report local preview and target digit metrics independently of layout."""
+    characters = {ch for sample in samples for ch in sample if ch.isprintable() and not ch.isspace()}
+    east_asian = {ch for ch in characters if is_cjk_char(ch)}
+    previews = {}
+    diagnostics = []
+    for name, row in roles.items():
+        family, weight = row['family'], row.get('weight', 'normal')
+        fonts = parse_font_family(family, row.get('language'))
+        samples_by_slot = {'latin': characters}
+        if row.get('slots'):
+            # Quick verification records painted slots without persisting slide text.
+            samples_by_slot = {slot: set() for slot in row['slots']}
+        elif east_asian and fonts['ea'] != fonts['latin']:
+            samples_by_slot = {'latin': characters - east_asian, 'ea': east_asian}
+        for slot, chars in samples_by_slot.items():
+            target = fonts[slot]
+            key = target, weight, frozenset(chars)
+            if key not in previews:
+                previews[key] = _preview_face(target, weight, chars)
+            info = dict(role=name, slot=slot, target=target, weight=weight, **previews[key])
+            if slot == 'latin':
+                info.update(_digit_diagnostics(family, weight, target))
+            diagnostics.append(info)
+    return diagnostics
+
+
+def _format_font_diagnostic(info: dict) -> str:
+    preview = info['preview'] or 'unavailable'
+    parts = [
+        f"[FONT] {info['role']} {info['slot']} ({info['weight']})",
+        f"target={info['target']}", f"fc-match preview={preview}",
+    ]
+    if info['substituted']:
+        parts.append('WARNING: local font substitution')
+    if info['missing_glyphs']:
+        glyphs = info['missing_glyphs']
+        missing = ' '.join(f'{ch} (U+{ord(ch):04X})' for ch in glyphs[:12])
+        if len(glyphs) > 12:
+            missing += f' and {len(glyphs) - 12} more'
+        parts.append(f'WARNING: missing preview glyphs: {missing}')
+    if 'advance_source' in info:
+        parts.append(f"advances={info['advance_source']}")
+        widths = info['digit_widths_em']
+        if len(widths) == 1:
+            parts.append(f'tabular digits 0–9: {widths[0]:.3f}em')
+        elif widths:
+            parts.append(f'WARNING: digits 0–9 have {len(widths)} widths ({widths[0]:.3f}–{widths[-1]:.3f}em)')
+        else:
+            parts.append('digit widths unknown')
+        if info['old_style_numerals']:
+            parts.append('WARNING: old-style numerals have varying heights')
+    return ' | '.join(parts)
+
+
 def _fallback_notes(
     roles: dict[str, tuple[str, float]],
     fallbacks: dict[str, str],
@@ -742,6 +867,7 @@ def _render_calibration_table(payload: dict[str, object], *, include_outline: bo
                 else f'{planned["px"]:.1f}px, {planned["slide"]}, {planned["text"]}'
             )
         lines.append(' | '.join(row))
+    lines.extend(_format_font_diagnostic(info) for info in payload.get('font_diagnostics', []))
     for note in payload.get('notes') or []:
         lines.append(f'[NOTE] {note}')
     lines.append(
@@ -831,8 +957,6 @@ def _run_calibrate(args: argparse.Namespace) -> int:
             row for row in _ordered_roles(roles)
             if row[0] in named_roles or row[0] not in previous_roles
         ]
-        if not ordered_roles:
-            raise ValueError('no typography size roles were found')
         source = 'spec_lock.md' if lock_path.is_file() else '--role'
         payload = _calibration_payload(
             ordered_roles,
@@ -846,6 +970,7 @@ def _run_calibrate(args: argparse.Namespace) -> int:
         merged_roles = dict(previous_roles)
         merged_roles.update(payload['roles'])
         payload['roles'] = merged_roles
+        payload['font_diagnostics'] = _font_diagnostics(merged_roles, args.sample)
         payload['notes'] = _fallback_notes(
             {name: (row['family'], row['size']) for name, row in merged_roles.items()},
             {
@@ -855,7 +980,7 @@ def _run_calibrate(args: argparse.Namespace) -> int:
         )
         if args.outline and not (project_path / 'design_spec.md').is_file():
             payload['notes'].append(
-                'no design_spec.md in this project (Quick writes none), so the '
+                'no design_spec.md in this project (Quick Mode writes none), so the '
                 '--outline column has no §IX source and stays empty'
             )
         bold_roles = sorted(name for name, row in merged_roles.items() if row.get('weight') == 'bold')
@@ -866,6 +991,8 @@ def _run_calibrate(args: argparse.Namespace) -> int:
             'realized as bold deck-wide with --role NAME:FAMILY:SIZE:bold: '
             'bold widens Latin and digits about 7%, while the bundled advance '
             'table gives CJK one width for both weights'
+            if merged_roles else
+            'no typography roles with both family and size; supply --role NAME:FAMILY:SIZE to calibrate'
         )
         output_path.parent.mkdir(parents=True, exist_ok=True)
         rendered_json = json.dumps(payload, ensure_ascii=False, indent=2)
@@ -928,8 +1055,8 @@ def build_parser() -> argparse.ArgumentParser:
         action='append',
         default=[],
         metavar='TEXT',
-        help='Planned text in a non-Latin, non-CJK script (Thai, Devanagari, '
-             'Arabic, Hebrew, Cyrillic, ...) measured as its own rate column; repeatable. The '
+        help='Check sample glyph coverage with fc-match. Non-Latin, non-CJK scripts '
+             'such as Thai or Arabic get their own rate column. Repeatable. The '
              'design_spec.md outline is scanned for such scripts automatically.',
     )
     calibrate.add_argument(

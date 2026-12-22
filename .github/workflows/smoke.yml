@@ -29,6 +29,6 @@ jobs:
       - name: Manifest resume tests (no GPU)
         working-directory: scripts
         run: python test_manifest_resume.py -v
-      - name: Upstream core & manifest/slicing/animation tests
+      - name: Upstream core & v8.0.1 regression tests
         working-directory: scripts
-        run: python -m unittest tests/test_server_detached.py tests/test_image_gen_manifest.py tests/test_image_backend_common.py tests/test_slice_images.py tests/test_animation_config_tooling.py -v
+        run: python -m unittest tests/test_server_detached.py tests/test_image_gen_manifest.py tests/test_image_backend_common.py tests/test_image_backend_qwen.py tests/test_slice_images.py tests/test_animation_config_tooling.py tests/test_svg_slide.py tests/test_project_manager_quick_verify.py tests/test_prompt_audit.py -v

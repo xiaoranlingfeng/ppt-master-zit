@@ -24,7 +24,7 @@ element contract):
 
 | Property family | Allowed inline `style` properties |
 |---|---|
-| Paint and line | `fill`, `stroke`, `stroke-width`, `stroke-dasharray`, `stroke-linecap`, `stroke-linejoin`, `fill-opacity`, `stroke-opacity`, `vector-effect` |
+| Paint and line | `fill`, `stroke`, `stroke-width`, `stroke-dasharray`, `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`, `fill-opacity`, `stroke-opacity`, `vector-effect` |
 | Text | `font-family`, `font-size`, `font-weight`, `font-style`, `text-anchor`, `letter-spacing`, `text-decoration` |
 | Alpha and definition paint | `opacity`, `stop-color`, `stop-opacity`, `flood-color`, `flood-opacity` |
 | Literal geometry | The element-specific properties in §2.1 |
@@ -67,18 +67,20 @@ when the referenced marker fits this native-arrow contract:
 | Concern | Required form |
 |---|---|
 | Reference | Exact local `url(#id)` to a `<marker>` in `<defs>` |
-| Orientation | `orient="auto"` or `orient="auto-start-reverse"`; the latter reverses `marker-start` while behaving like `auto` at `marker-end` |
+| Orientation | Directional tips must point outward. A right-facing tip uses `orient="auto-start-reverse"` at the start and either `auto` or `auto-start-reverse` at the end. A left-facing start uses `auto`. |
 | Shape | One direct shape representing a DrawingML `triangle`, `stealth`, `arrow`, `diamond`, or `oval` line end: a 3-vertex `<polygon>` / closed path (triangle), a simple concave 4-vertex `<polygon>` / closed path (stealth), an open 3-vertex path (arrow), a simple convex 4-vertex `<polygon>` / closed path (diamond), or one `<circle>` / `<ellipse>` (oval) |
 | Path grammar | One explicit `M`/`L` command per vertex. Triangle, stealth, and diamond paths end in `Z`; arrow paths remain open after the third vertex. No `H`, `V`, curves, or implicit multi-point `L` inside a marker path |
 | Color parity | Triangle, stealth, diamond, and oval use a fill matching the parent line stroke. The open arrow uses `fill="none"` and a stroke matching the parent line stroke. DrawingML line ends inherit the line color |
 
 The converter maps these five shapes to their corresponding DrawingML line-end
 types. Prefer `<polygon>` for the closed triangle, stealth, and diamond forms;
-the open arrow form requires `<path>`. Four-vertex shapes must be simple and
+the open arrow form requires `<path>`. A tip must lie between the heights of
+the two vertices of its vertical base. Four-vertex shapes must be simple and
 non-degenerate: convex geometry maps to diamond and concave geometry maps to
 stealth. Other marker shapes have no native mapping and block export instead
 of being silently dropped. Marker type is `Native-normalized`; size is
-`Approximate` (`sm` / `med` / `lg`).
+`Approximate` (`sm` / `med` / `lg`). For `markerUnits="userSpaceOnUse"`,
+the exporter converts lengths into effective stroke widths before sizing.
 
 PPTX import compatibility, tolerant recovery, strict-mode rejection, and
 diagnostic behavior are indexed in
@@ -99,12 +101,13 @@ as compatible input.
 | Shape is one of: `<circle>`, `<ellipse>`, `<rect>` (optional rx/ry), `<path>`, `<polygon>` | These map to DrawingML geometry (preset or custom) |
 | No `clip-rule` or `fill-rule`, whether direct or in inline `style` | DrawingML picture geometry has no equivalent winding-rule control |
 | Used only on `<image>` or a compatible legacy imported crop wrapper | Shapes, groups, text, and generalized nested SVG targets are forbidden |
+| Positive-area intersection with target image frame | The resolved clip contour must intersect the target `<image>` frame (default `clipPathUnits="userSpaceOnUse"` uses `<image>` coordinate space, not `(0,0)`-relative; use `0..1` normalized coordinates only with `clipPathUnits="objectBoundingBox"`). Disjoint clips fail both checker and export |
 
 | SVG clip shape | DrawingML output |
 |---|---|
-| `<circle>` / `<ellipse>` | Full-frame `<a:prstGeom prst="ellipse"/>`; the child must exactly cover the image frame. A `userSpaceOnUse` circle requires a square physical frame; a normalized `objectBoundingBox` circle may fill any frame |
-| `<rect>` / `<rect rx="..."/>` | A plain full-frame rect is a compatible no-op; rounded form maps to full-frame `<a:prstGeom prst="roundRect"/>` with one physical radius adjustment. The rect must exactly cover the image frame and cannot express non-uniform physical corner radii |
-| `<path>` / `<polygon>` | `<a:custGeom>` with coordinates mapped into the image frame |
+| `<circle>` / `<ellipse>` | Full-frame shapes map to `<a:prstGeom prst="ellipse"/>` (`userSpaceOnUse` circles require a square physical frame; normalized `objectBoundingBox` circles fill any frame). Partial or offset primitive circles/ellipses fall back automatically to `<a:custGeom>` |
+| `<rect>` / `<rect rx="..."/>` | A plain full-frame rect is a compatible no-op; rounded full-frame rects with equal physical corner radii map to `<a:prstGeom prst="roundRect"/>`. Partial, offset, or unequal-radius rects fall back automatically to `<a:custGeom>` (and partial/offset rects paired with `preserveAspectRatio="... meet"` fail the aspect-stretch check unless the frame matches the image ratio or uses `slice`) |
+| `<path>` / `<polygon>` | `<a:custGeom>` with coordinates mapped into the image frame. Both `preset_shape_svg.py --as-clip-path` and `shape_boolean_svg.py --as-clip-path` emit DrawingML-safe `<clipPath><path d="..."/></clipPath>` fragments directly (validating single closed positive-area contours with no holes, no multi-layer drops, and no transforms) |
 
 A contour that depends on even-odd or another explicit winding rule is outside
 this mapping and must be rebuilt as one unambiguous visible contour or
@@ -272,69 +275,75 @@ than byte-identical OOXML.
 
 ## §1.5 Authored native PowerPoint presets — machine contract
 
-Selection behavior lives in
-[`native-shape-authoring.md`](../../references/native-shape-authoring.md);
-this section owns the machine contract of the compact canonical fragment that
-`preset_shape_svg.py` prints.
+For contour selection see [`native-shape-authoring.md`](../../references/native-shape-authoring.md) §1.
+The producers in [`shared-standards-core.md`](../../references/shared-standards-core.md) §1.5
+share `render_preset_shape_fragment()`. The checker and exporter regenerate the
+locked registry layers to validate every compact atom.
 
 | Metadata / structure | Required behavior |
 |---|---|
-| `data-pptx-authoring="preset"` | Appears once on the logical `<g>`; distinguishes strict project authoring from legacy/imported metadata. |
-| `data-pptx-object` | `shape` or `connector`; connector-family presets must use `connector`, and `connector` must use a connector-family preset. Authored connectors require `fill="none"` plus a visible stroke and export as unconnected `p:cxnSp`. |
-| `data-pptx-prst`, `data-pptx-frame`, `data-pptx-av-*` | Generated together from the locked registry and written once on the logical group. The frame is the helper's exact four-part, space-separated ordinary-decimal spelling and remains authoritative even when visible path bounds differ; commas, scientific notation, leading `+`, and redundant decimal spellings are rejected. |
+| `data-pptx-authoring="preset"` | Mark the logical `<g>` once for strict authoring. |
+| `data-pptx-object` | Use `connector` for connector presets and `shape` otherwise. Connectors require `fill="none"` and a visible stroke. Ends default to free. |
+| `data-pptx-start-shape-id` + `data-pptx-start-site`, `data-pptx-end-shape-id` + `data-pptx-end-site` | Optional [SVG ID and site pairs](svg-pipeline.md#native-connector-bindings). Match the logical group and expanded carrier. |
+| `data-pptx-fixed-route="1"` | `bentConnector*` only. Match group and carrier. Two free ends lock the bend guides on a `p:sp` with the same preset. Bindings retain `p:cxnSp`. |
+| `data-pptx-prst`, `data-pptx-frame`, `data-pptx-av-*` | Use the locked registry output once per group. The frame overrides visible bounds. Keep four space-separated canonical decimals without commas, exponents, leading `+` or redundant digits. Adjustments accept `deg` × 60000 and `%` × 1000, including values above 100% where supported. `--rotate` / `rotate` rotates around the frame center. `--as-clip-path` / `as_clip_path` bakes rotation into a single-contour `<clipPath>` for `<defs>`. Clips reject connectors, paint, filters, multiple layers, holes and out-of-frame contours. |
 | Local `fill` / `stroke` plus supported paint attributes | Base paint is written once on the group; a visible stroke also carries an explicit width. Canonical page/template authoring keeps channel paint local. Compatible ancestor paint/opacity may compose under the general SVG rules and receives a recommendation warning. |
-| Optional direct `filter="url(#id)"` | Shape presets only: the helper writes one exact local reference to a direct `svg-effects.md` §6.4 filter definition. It compiles once on the complete native shape; connector presets, inline style, ordinary group filters, and child-path filters remain unsupported. |
-| Ordered direct `<path>` children | Browser-visible registry layers only. Each child writes just its required path-level fill/stroke override; labels and decorations stay outside the atomic group. |
+| Miter limit | `--stroke-miterlimit` or batch `stroke_miterlimit` uses §6.6. Requires a stroke and is unavailable in clip mode. |
+| Open preset line ends | `--marker-start` / `--marker-end` or batch `marker_start` / `marker_end` accept a local id or `url(#id)` per §1.1. Use `fill="none"` with one visible open stroke, as on `arc`. Closed, filled, multiple-contour and clip-path presets reject markers. The helper puts them on the stroked path and expansion copies them to the native geometry carrier. |
+| Optional direct `filter="url(#id)"` | Shape presets and validated compact connectors: the helper writes one exact local reference to a direct `svg-effects.md` §6.4 filter definition. It compiles once on the complete native shape or connector; inline style, ordinary group filters, and child-path filters remain unsupported. |
+| Ordered direct `<path>` children | Browser-visible registry layers only. Each child carries its required paint overrides and any §1.1 line ends on the open stroke. Keep labels and decorations outside the atomic group. |
 | No carrier / wrapper / fingerprint | `data-pptx-part`, hidden geometry carriers, preview wrappers, and `data-pptx-preview-sha256` belong to expanded import/compatibility transport, not canonical project authoring. |
+| Component metadata | In component fragments the validator admits only `data-pptx-authoring`, `data-pptx-prst`, `data-pptx-frame`, `data-pptx-object`, `data-pptx-shape-name` and registered `data-pptx-av-*` adjustments on the compact preset group, plus `data-pptx-path-index` on its direct registry paths. All other `data-pptx-*` attributes are rejected. |
+| Inline `data-pptx-preset` shorthand | `preset_shape_svg.py expand <path>` idempotently expands empty SVG `<rect>` or `<g data-pptx-frame="X Y W H">` elements (shapes and connectors) and `<clipPath>` elements (single-contour clips with ID and frame). Namespace-aware Expat span replacement preserves line endings, comments and editor annotations with locking, digest and symlink/junction checks. Live Preview expands in memory, excludes atomic child paths from temporary IDs and direct edits, and returns 409 on source drift during edit, annotate, delete, undo, replay or save-all. Expand before `shape_boolean_svg.py render` reads SVG operands, stamping, checker (including roundtrip), finalize and export (including injected resources and nested images). Keep shorthands and authored presets out of `icons/` and local `<use>` targets. |
 
-Template ownership metadata is orthogonal to preset geometry. After inserting
-the complete helper output, `create-template` may add only the registered
-`data-pptx-layer`, `data-pptx-editable`, `data-pptx-carrier`, or
-`data-pptx-role` attribute needed by the surrounding structured contract. It
-must not change preset/frame/adjustment/paint metadata, the filter reference,
-or any direct path.
+**Text layout output** — `expand --json` emits `text_rect_px` as `[x,y,width,height]`.
+`describe --frame` uses `text_rectangle_px` with the same four named fields.
+`has_text_rectangle` records whether the registry defines the guides, even when
+the evaluated rectangle is invalid. For center rotations both commands report
+the atom's SVG `transform` and `text_corners_px` in original top-left, top-right,
+bottom-right, bottom-left order after rotation. See
+[`native-shape-authoring.md`](../../references/native-shape-authoring.md) §1 for label placement.
 
-**Reusable-template boundary**: a project-owned canonical template may retain
-one complete helper-generated atomic fragment when the stock preset is an exact
-semantic match and both its paint and optional effect stay inside the authoring
-boundary. The fragment is an executable exemplar and one semantic atom, not a
-freely editable template primitive. It may be Slide-local, the one carrier of
-an `object` slot, or a direct Master/Layout fixed atom. An adaptation may reuse
-it unchanged only when preset, frame, adjustments, paint, and the optional
-filter reference are unchanged; otherwise regenerate the whole fragment with
-the helper. Imported, mirror, and third-party templates are never upgraded by
-contour inference.
+**Reusable templates** — A canonical project template can retain an exact
+helper-generated preset as one Slide-local atom, an `object` slot carrier or
+a direct Master/Layout atom. Only add structured ownership attributes
+(`data-pptx-layer`, `data-pptx-editable`, `data-pptx-carrier`, `data-pptx-role`).
+Keep paths intact. Regenerate the entire fragment for any preset, frame,
+adjustment, paint or filter change. Never infer presets from imported,
+mirrored or third-party contours.
 
-**Authoring paint/effect boundary**: v1 accepts `none` or six-digit solid HEX
-fill and stroke, optional fill/stroke opacity, stroke width, line cap, line
-join, and one shape-only local filter id under `svg-effects.md` §6.4. Use
-ordinary SVG for gradients, patterns, or other treatments outside this narrow
-contract. Registry-derived multi-path darken/lighten colors and other
-contextual derivatives need no separate lock row unless they become a
-recurring named role. Mirror preserves source paint under §1.4 instead.
+**Authoring paint/effect boundary**: the helper accepts `none`, six-digit solid
+HEX, or local `url(#id)` paint references (gradients and patterns for fill;
+solid or gradient for stroke — presets with zero-width/zero-height stroked
+lines reject objectBoundingBox gradient strokes), optional fill/stroke opacity,
+stroke width, §6.6 dash, cap, join and miter limit, and one local filter id under `svg-effects.md` §6.4. Multi-path presets with
+gradient fills export as `Native-normalized` (`a:prstGeom` + `a:gradFill`,
+without per-face preview tint derivation). Registry-derived multi-path
+darken/lighten colors for solid fills and other contextual derivatives need no
+separate lock row unless they become a recurring named role. Mirror preserves
+source paint under §1.4 instead.
 
 **Validation**: quality check and export both rerender authored fragments from
-`preset + frame + adjustments + group paint` and compare every visible path and
+`preset + frame + adjustments + group paint + path markers` and compare every visible path and
 path-level paint override directly. They separately validate the optional
 effect reference through `svg-effects.md` §6.4. Registry-path edits, geometry
 metadata that leaves those paths stale, unknown adjustments, invalid or
 unresolved filter references, out-of-range frames/transforms, zero-scale
-transforms, and shear/skew fail closed. Export expands the validated compact
-group only in memory and reuses the lossless native-shape conversion path.
+transforms, non-uniform `scale(sx sy)` on aspect-sensitive presets (pass the
+target `--frame` instead; direct export falls back to lossless `a:custGeom` to
+avoid DrawingML short-side distortion), and shear/skew fail closed. Export
+expands the validated compact group only in memory and reuses the lossless
+native-shape conversion path.
 Older authored carrier/preview fragments remain compatible as ordinary
 Slide-local input and receive a non-blocking migration warning; they do not
 gain the new compact group's structured-atom exception. `pptx_to_svg` expanded
 output remains the lossless round-trip form and is not warned as authored
 input.
 
-**Fidelity boundary**: an unchanged authored fragment is `Native-stable` as
-one `p:sp` or `p:cxnSp`. Text remains outside the atomic fragment and may
-export as a grouped editable text box. Authoring v1 creates only unconnected
-`p:cxnSp`; it does not accept hand-written endpoint/site metadata. An
-`actionButton*` preset maps visual geometry only. Preset appearance never
-invents connector attachment, action behavior, navigation targets, or
-hyperlinks; link behavior is authored under
-[`native-hyperlinks.md`](../../references/native-hyperlinks.md).
+**Fidelity** — An unchanged fragment exports as one `Native-stable` `p:sp` or
+`p:cxnSp`. External text can group as an editable text box. Attachment needs
+explicit sites. `actionButton*` provides only geometry. Author actions and
+navigation separately per [native hyperlinks](../../references/native-hyperlinks.md).
 
 ---
 
@@ -430,19 +439,23 @@ narrower explicit solid-background ownership contract in
 **Flat packaging**: `pptx_structure.mode: flat` keeps represented objects
 Slide-local; export emits one clean Master plus Blank Layout, removes stock
 content placeholders/Layout inventory, and retains the standard
-date/footer/slide-number hooks. Without a Layout/Deck owner, Quick uses the
-same ownership with converter-default theme scaffolding. Reusable Layouts are
-mapped through `page_layouts` / `page_pptx_layouts` in Default and inferred
-from the complete structured SVG roster in Quick; ownership is never inferred
-from repeated Slide-local geometry.
+date/footer/slide-number hooks. Quick Mode derives themes from SVG pages
+for flat decks without templates. For structured decks, Quick Mode resolves
+Layouts from the complete SVG roster. Guided Mode uses `page_layouts` for
+input provenance and `page_pptx_layouts` for output assignments. Neither mode
+infers ownership from repeated Slide-local geometry.
 
-**Root-group bounds checks**: every visible direct root `<g>` except a compact
-helper-authored preset atom declares root-coordinate
-`data-pptx-bounds="x y width height"`. The checker fails ordinary root-group
-overlap exceeding `1px` on both axes (structured slots, structural-role groups,
-and off-canvas Morph staging groups are exempt; structured Slide-local groups
-are not). It compares each subcanvas with the root `viewBox`, and estimable
-descendant text — including both multiline `<tspan>` forms — with the
+**Root-group bounds and text collision checks**: every visible direct root `<g>`
+except a compact helper-authored preset atom declares root-coordinate
+`data-pptx-bounds="x y width height"`. Non-text root modules and layered
+graphics may overlap bounding boxes freely (recorded as informational
+`overlapping_root_bounds`); the checker instead validates per-line visible text
+polygons (including rotated quads via 2D SAT), failing cross-module text
+collisions exceeding `1px` and severe same-module text collisions (structured
+slots, structural-role groups, off-canvas Morph staging groups, and unchanged
+mirror source geometry are exempt; roundtrip reports collisions involving at
+least one edited text). It compares each subcanvas with the root `viewBox`, and
+estimable descendant text — including both multiline `<tspan>` forms — with the
 subcanvas using the shared per-run width estimate, inline-formula height
 envelope, and DrawingML wrapping headroom; it separately compares estimable
 visible text with the root `viewBox` before that headroom. Per side, overflow
@@ -516,13 +529,22 @@ closed parser checks.
 
 | Target | Contract and fidelity |
 |---|---|
-| `<rect>`, `<circle>`, `<ellipse>`, `<path>`, `<polygon>` fill/stroke | Linear `Native-normalized`; radial `Approximate` |
-| `<line>` / `<polyline>` | Gradient stroke only; linear `Native-normalized`, radial `Approximate` |
+| `<rect>`, `<circle>`, `<ellipse>`, `<path>`, `<polygon>`, `<polyline>` fill/stroke | Linear `Native-normalized`; radial `Approximate` |
+| `<line>` | Gradient stroke only; linear `Native-normalized`, radial `Approximate` |
 | `<text>` / non-positional `<tspan>` | Gradient fill only; no gradient text outline |
 | `<image>` | No gradient paint; use §6.5 overlays |
 
-Linear export preserves stops/alpha and reduces direction to an angle;
-coincident endpoints are invalid. Radial export preserves the effective focus
+Linear export projects stops and alpha onto the full frame axis, preserving
+local ramps. Freeform gradients rotate and reflect with the native shape.
+Coincident endpoints are invalid.
+An oblique DrawingML `scaled="0"` ramp in a positive frame maps to the SVG
+unit-box direction `(width × cos θ, height × sin θ)`. When rebuilding a
+non-square shape, outline or background, export recovers the physical angle
+with `atan2(Δy / height, Δx / width)`. An unchanged native payload keeps its
+original scaling flag. A missing or degenerate frame triggers a normalization
+diagnostic on tolerant import and rejection on strict import.
+
+Radial export preserves the effective focus
 (`fx/fy`, otherwise `cx/cy`) as a point-focused circle; its outer center and
 radius normalize to `0.5`, so distinct outer `cx/cy` and `r` are dropped. A
 focus outside that canonical circle is invalid because SVG renderers clamp it
@@ -568,6 +590,9 @@ Filters are native-effect metadata, not a general pixel-filter surface.
 | Classification | Meaningful non-zero offset → one outer shadow; zero/no offset → one glow |
 | Fidelity | `Approximate`; one filter becomes one DrawingML effect |
 
+Offsets follow the target's cumulative linear transform. The single native
+blur radius scales by the geometric mean of the two axis scales. The checker
+flags this approximation under non-uniform scaling and warns on bare blur.
 Flood opacity, linear `feFuncA slope`, and element opacity multiply; the
 converter-only historical path may also multiply flood-color alpha and
 ancestor group opacity. Native export does not preserve filter-region,
@@ -637,8 +662,10 @@ non-root `<svg>` is the exact wrapper accepted by the shared crop parser:
 
 The inner image may add only registered `opacity` and that clip. Quantize the
 `viewBox` without clamping: every signed crop fits
-`-2147483648..2147483647`, with `l + r < 100000` and `t + b < 100000`. Retain
-negative/outside-source crops exactly; write redundant `0 0 1 1` as a plain
+`-2147483648..2147483647`, with `l + r < 100000` and `t + b < 100000`. Authored
+windows must still intersect the unit image on both axes after rounding.
+Partial overhang retains its signed offsets. Imported source shapes may
+retain a detached crop. Write redundant `0 0 1 1` as a plain
 `<image>`. Extra, indirect, or character content; unknown attributes;
 malformed or unrepresentable crops; and general nested viewports fail.
 
@@ -647,11 +674,13 @@ malformed or unrepresentable crops; and general nested viewports fail.
 | Surface | Contract / native result |
 |---|---|
 | Solid stroke/width/alpha | `Native-stable` editable line |
-| `4,4`; `6,3`; `2,2`; `8,4`; `8,4,2,4` (comma or space separators) | `dash`; `dash`; `sysDot`; `lgDash`; `lgDashDot` (`Native-normalized`) |
+| Preset dashes (commas or spaces) | `none` → `solid`, `1,3` → `dot`, `4,4` or `6,3` → `dash`, `8,4` → `lgDash`, `4,4,1,4` → `dashDot`, `8,4,2,4` → `lgDashDot`, `8,4,2,4,2,4` → `lgDashDotDot` |
+| System dashes | `2,2` → `sysDot`, `3,3` → `sysDash`, `3,3,1,3` → `sysDashDot`, `3,3,1,3,1,3` → `sysDashDotDot` |
 | Canonical custom dash | Exactly two positive finite unitless ordinary decimals (`dash gap`); export scales/quantizes against stroke width; `Native-normalized` |
 | Compatible custom dash | Three or more positive finite unitless values reduce to the first pair with a checker recommendation; compatible numeric spellings also warn |
 | `stroke-linecap` | `butt`, `round`, `square`; `Native-stable` |
 | `stroke-linejoin` | `miter`, `round`, `bevel`; `Native-stable` |
+| `stroke-miterlimit` | Unitless ASCII decimal in `[1, 21474.83647]` before rounding. A miter join maps to `<a:miter lim="…"/>` at `100000` per unit, rounded once to the nearest integer (ties up). Import retains explicit `800000` as `8`. SVG defaults to `4`, so specify `4` to export `400000`. A miter join without a limit exports `800000`. |
 | `vector-effect` | Exactly `none` or `non-scaling-stroke`; export resolves the choice into native line width (`Native-normalized`) |
 | `stroke-dashoffset` | No general line mapping; allowed only as a direct finite unitless ordinary-decimal attribute on a §6.10 thick-circle shorthand (`px` suffix warns) |
 | Gradient stroke | §6.3; re-import may flatten to first stop |
@@ -666,8 +695,11 @@ and negative or zero entries are errors (the only zero exception is a gap on
 the §6.10 thick-circle element). Cap, join, and `vector-effect` accept only the
 exact lowercase tokens above; surrounding whitespace warns, every other token
 is an error. PPTX import treats unsupported line properties as source
-diagnostics: tolerant mode retains the object and omits only the unsupported
-outline; `--strict` retains the closed rejection behavior.
+diagnostics. Tolerant mode retains the object and omits only the unsupported
+outline. For `a:miter lim="0"` alone it keeps the stroke, defaults the join and
+reports `stroke-miter-defaulted`. Strict import rejects the malformed limit.
+SVG authoring and export reject invalid limits in every mode. Stroked text
+cannot carry a direct or inherited `stroke-miterlimit`.
 
 ## §6.7 Text property grammar
 
@@ -701,6 +733,12 @@ clusters (combining marks, variation selectors, emoji modifiers and ZWJ
 sequences, paired regional indicators, same-script virama conjuncts receive no
 internal spacing). An unchanged imported native text body reuses the geometry
 carrier's frame and attaches the preserved `txBody` payload.
+
+For imported `prstTxWarp`, a literal-only edit with unchanged frame, layout,
+run structure and styling patches the corresponding `a:t` values in the
+relationship-free source `txBody`. If source runs cannot be matched safely
+or the original body is unavailable, the rebuild reports
+`native-text-warp-lost`. This does not add SVG warp authoring syntax.
 
 **Element-specific text surface**:
 
@@ -770,7 +808,7 @@ the source group flip.
 | `C` | Cubic Bézier | `Native-normalized` |
 | `S/Q/T` | Explicit cubic controls | `Native-normalized` |
 | `A` | Cubic segments of at most 90° | `Approximate` |
-| `Z`; polygon/polyline | Closed/open freeform | `Native-normalized` |
+| `Z`; polygon/polyline | Closed/open freeform. A filled polyline closes the fill only and keeps the stroke open. | `Native-normalized` |
 
 Generated `path@d` and `polygon` / `polyline@points` use finite unitless
 ordinary decimals and only the commands above; each command accepts its
@@ -787,12 +825,16 @@ polyline at least two. Command identity, relative coordinates, shorthand, arc
 parameters, and original handles are not retained; geometry needs non-zero
 bounds. Do not depend on `fill-rule="evenodd"`.
 
-| Rounded rect input | Result |
+The checker warns on zero-area rectangles, circles, and ellipses. Authored
+`donut` and `blockArc` presets require a visible stroke at zero thickness.
+Rectangles and full-frame image clips copy a missing radius from its opposite
+axis, then clamp each radius to half the corresponding side.
+
+| Effective corner radii | Result |
 |---|---|
-| One positive radius, or `0 < rx == ry <= min(width,height)/2` | `Native-stable` adjustable `roundRect` without distorting transforms; the same short-side limit applies to one-radius input |
-| `0 < abs(rx-ry) < 0.5px` after scaling | One normalized native radius; `Approximate` |
-| `abs(rx-ry) >= 0.5px`, either positive | Cubic custom geometry; no radius handle; `Approximate` |
-| Equal radius above half the short side | Native short-side clamp may differ from SVG; `Approximate` |
+| Either zero | Plain rectangle |
+| Equal positive radii | Adjustable `roundRect` without distorting transforms |
+| Unequal positive radii | Cubic custom geometry with elliptical corners (`Approximate`) |
 
 ## §6.10 Thick-circle shorthand
 

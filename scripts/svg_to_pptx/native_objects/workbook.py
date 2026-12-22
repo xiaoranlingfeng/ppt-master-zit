@@ -150,7 +150,7 @@ def _minimal_category_chart_workbook(chart_data: dict[str, Any]) -> bytes:
         return _minimal_workbook(rows)
 
     categories = chart_data["categories"]
-    series = chart_data["series"]
+    series = chart_data.get("workbook_series", chart_data["series"])
     rows: list[list[Any]] = [[None] + [item["name"] for item in series]]
     for row_index, category in enumerate(categories):
         rows.append([category] + [item["values"][row_index] for item in series])
@@ -184,16 +184,17 @@ def _minimal_xy_chart_workbook(chart_data: dict[str, Any]) -> bytes:
 
 def _minimal_chart_ex_workbook(chart_data: dict[str, Any]) -> bytes:
     chart_type = chart_data["type"]
+    series_name = chart_data.get("series_name", "Value")
     if chart_type in {"sunburst", "treemap"}:
         levels = chart_data["levels"]
-        rows: list[list[Any]] = [[f"Level {idx + 1}" for idx in range(len(levels))] + ["Value"]]
+        rows: list[list[Any]] = [[f"Level {idx + 1}" for idx in range(len(levels))] + [series_name]]
         for row_idx, value in enumerate(chart_data["values"]):
             rows.append([level[row_idx] for level in levels] + [value])
         return _minimal_workbook(rows)
     if chart_type == "histogram":
-        return _minimal_workbook([["Value"]] + [[value] for value in chart_data["values"]])
+        return _minimal_workbook([[series_name]] + [[value] for value in chart_data["values"]])
     if chart_type in {"funnel", "pareto", "waterfall"}:
-        rows = [["Category", "Value"]]
+        rows = [["Category", series_name]]
         rows.extend(
             [category, chart_data["values"][idx]]
             for idx, category in enumerate(chart_data["categories"])

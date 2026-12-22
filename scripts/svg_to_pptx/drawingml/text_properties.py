@@ -10,10 +10,20 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from xml.etree import ElementTree as ET
 
-from .utils import font_px_to_hpt, parse_svg_length
+from .utils import (
+    PROJECT_NON_VISUAL_DEFINITION_CHILD_TAGS,
+    _extract_inheritable_styles,
+    _project_effective_presentation_value,
+    font_px_to_hpt,
+    parse_inline_style,
+    parse_opacity,
+    parse_svg_color,
+    parse_svg_length,
+)
 
 
 _SVG_TEXT_PROPERTIES = frozenset({
@@ -434,6 +444,44 @@ def _iter_style_declarations(
     return declarations, malformed
 
 
+def iter_visible_text_styles(
+    root: ET.Element,
+    inherited: dict[str, str] | None = None,
+) -> Iterator[tuple[ET.Element, ET.Element, dict[str, str]]]:
+    """Yield the text frame, run owner and effective style of painted text in SVG order."""
+    def transparent(value: str | None) -> bool:
+        try:
+            return parse_opacity(value, allow_percentage=True) == 0
+        except ValueError:
+            return False  # Declaration errors belong to the SVG validator.
+
+    def visit(node: ET.Element, parent: dict[str, str], frame: ET.Element | None):
+        tag = _local_name(node.tag)
+        if tag in PROJECT_NON_VISUAL_DEFINITION_CHILD_TAGS:
+            return
+        inline = parse_inline_style(node.get('style'))
+        if inline.get('display', node.get('display')) == 'none' or transparent(
+            inline.get('opacity', node.get('opacity'))
+        ):
+            return
+        if tag == 'text':
+            frame = node
+        style = {**parent, **_extract_inheritable_styles(node)}
+        style['visibility'] = inline.get('visibility', node.get('visibility', parent.get('visibility', '')))
+        visible = frame is not None and style['visibility'] not in {'hidden', 'collapse'}
+        if visible:
+            fill = style.get('fill', '#000000')
+            visible = fill != 'none' and parse_svg_color(fill)[1] > 0 and not transparent(style.get('fill-opacity'))
+        if visible and (node.text or '').strip():
+            yield frame, node, style
+        for child in node:
+            yield from visit(child, style, frame)
+            if visible and (child.tail or '').strip():
+                yield frame, node, style
+
+    yield from visit(root, inherited or {}, None)
+
+
 def _resolve_font_sizes(
     root: ET.Element,
 ) -> tuple[dict[int, float], list[TextPropertyDiagnostic]]:
@@ -711,6 +759,7 @@ def project_text_property_diagnostics(
 ) -> list[TextPropertyDiagnostic]:
     """Validate the closed text attribute/value surface for one SVG tree."""
     font_sizes, diagnostics = _resolve_font_sizes(root)
+    parents = {id(child): parent for parent in root.iter() for child in parent}
 
     for elem in root.iter():
         tag = _local_name(elem.tag)
@@ -750,6 +799,23 @@ def project_text_property_diagnostics(
                 ))
 
         declarations, malformed = _iter_style_declarations(elem)
+        if tag in {'text', 'tspan'} and (
+            (elem.text or '').strip() or any((child.tail or '').strip() for child in elem)
+        ):
+            # A tspan can introduce or suppress a stroke independently of its parent.
+            stroke = _project_effective_presentation_value(elem, 'stroke', parents)
+            if stroke and stroke.strip().lower() not in {'none', 'transparent'}:
+                limit = _project_effective_presentation_value(elem, 'stroke-miterlimit', parents)
+                if (
+                    limit is not None
+                    and 'stroke-miterlimit' not in elem.attrib
+                    and 'stroke-miterlimit' not in dict(declarations)
+                ):
+                    diagnostics.append(TextPropertyDiagnostic(
+                        'error', label, 'inherited', 'stroke-miterlimit', limit,
+                        f'{label} inherits stroke-miterlimit on stroked text. '
+                        'Scope the miter limit to non-text shapes.',
+                    ))
         for fragment in malformed:
             property_hint = fragment.split(None, 1)[0].lower()
             if (

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 from xml.etree import ElementTree as ET
 
 
@@ -36,6 +37,9 @@ SLIDE_JUMP_ACTION = "ppaction://hlinksldjump"
 SHAPE_HYPERLINK_ATTR = "data-pptx-shape-hyperlink"
 SOURCE_HREF_ATTR = "data-pptx-source-href"
 ADOPTED_SOURCE_LINK_ATTR = "data-pptx-adopted-source-link"
+_ANCHOR_OWN_ATTRIBUTES = frozenset({
+    "href", f"{{{XLINK_NS}}}href", "xlink:href", SOURCE_HREF_ATTR, ADOPTED_SOURCE_LINK_ATTR,
+})
 
 _SLIDE_TARGET_RE = re.compile(r"#slide-([1-9][0-9]*)")
 _URI_SCHEME_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*):")
@@ -43,6 +47,7 @@ _FORBIDDEN_EXTERNAL_SCHEMES = frozenset({
     "data",
     "file",
     "javascript",
+    "ppaction",
     "vbscript",
 })
 _NON_OUTPUT_ANCESTORS = frozenset({
@@ -85,6 +90,22 @@ def _local_name(elem: ET.Element) -> str:
     return elem.tag.rsplit("}", 1)[-1]
 
 
+def anchor_wrapped_group(elem: ET.Element) -> ET.Element | None:
+    """Unwrap only a single group with a link and optional round-trip provenance."""
+    if elem.tag not in ("a", f"{{{SVG_NS}}}a") or not _ANCHOR_OWN_ATTRIBUTES.issuperset(elem.attrib):
+        return None
+    visual = [child for child in elem if _local_name(child) not in _NON_OUTPUT_ANCESTORS]
+    if len(visual) != 1 or visual[0].tag not in ("g", f"{{{SVG_NS}}}g"):
+        return None
+    return visual[0]
+
+
+def effective_top_level(elem: ET.Element) -> ET.Element:
+    """Return the visual unit used by layout, animation, and shape identity scans."""
+    wrapped = anchor_wrapped_group(elem)
+    return elem if wrapped is None else wrapped
+
+
 def parse_hyperlink_target(
     raw: str,
     *,
@@ -105,12 +126,12 @@ def parse_hyperlink_target(
         raise HyperlinkContractError(
             "hyperlink target must not contain leading or trailing whitespace"
         )
-    if any(ord(char) < 0x21 or ord(char) == 0x7F for char in raw):
+    if any(char.isspace() or ord(char) < 0x21 or ord(char) == 0x7F for char in raw):
         raise HyperlinkContractError(
             "hyperlink target must not contain whitespace or control characters; "
             "percent-encode URI spaces"
         )
-    if "\\" in raw:
+    if "\\" in raw or re.match(r"^[A-Za-z]:/", raw):
         raise HyperlinkContractError(
             "hyperlink target must use URI syntax, not a filesystem path"
         )
@@ -142,6 +163,17 @@ def parse_hyperlink_target(
         raise HyperlinkContractError(
             f"external hyperlink scheme {scheme!r} is not allowed"
         )
+    if not raw[scheme_match.end():] or re.search(r"%(?![0-9A-Fa-f]{2})", raw):
+        raise HyperlinkContractError("supply a complete URI with valid percent escapes")
+    if scheme in {"http", "https"}:
+        try:
+            target = urlsplit(raw)
+            # Reading port also rejects malformed and out-of-range values.
+            _ = target.port
+        except ValueError as exc:
+            raise HyperlinkContractError(f"invalid HTTP hyperlink: {exc}") from exc
+        if not target.hostname:
+            raise HyperlinkContractError("HTTP hyperlinks require a host")
     return HyperlinkTarget(raw=raw, kind="external")
 
 

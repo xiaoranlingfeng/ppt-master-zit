@@ -24,7 +24,7 @@ Create one reusable template workspace under the local library (default) or `pro
 
 Never create an optional directory or placeholder solely to keep an empty path; leave pre-existing empty project scaffolding untouched and omit it from completion. Create Style contributes only its spec.
 
-**Boundaries**: Create Template never fills content into a PPTX, adds Master/Layout structure to an existing PPTX/SVG, or outputs the user's final deck. It authors a separate workspace whose root returns to [`generate-pptx`](./generate-pptx.md) Step 3 as an exact candidate (a project-scoped workspace selected for its own project is consumed in place). Page images that should become final editable slides use [`image-to-pptx.md`](./profiles/image-to-pptx.md), not a template.
+**Boundaries**: Create Template is for **recurring reusable** Brand/Style/Layout/Deck workspaces; it never fills content into a PPTX, adds Master/Layout structure to an existing PPTX/SVG, or outputs the user's final deck. It authors a separate workspace whose root hands off to [`generate-pptx`](./generate-pptx.md) Step 3 or [`quick-generate`](./profiles/quick-generate.md) §2 as an exact candidate (a project-scoped workspace selected for its own project is consumed in place). For a **one-off** deck inspired by 1–N reference PPTXs plus new content, skip Create Template and route directly to Generate PPTX (`project_manager.py inspect-reference`). Page images that should become final editable slides use [`image-to-pptx.md`](./profiles/image-to-pptx.md), not a template.
 
 ## Child Workflow Dispatch
 
@@ -36,12 +36,6 @@ Never create an optional directory or placeholder solely to keep an empty path; 
 | Create Deck | Reuse a branded structural system or a recurring application | `templates/local/decks/<deck_id>/` | Descriptive application context, integrated identity/structure, SVG roster |
 
 A complete source PPTX does not determine the kind — classify only the stable rules worth reusing. A request for one organisation's "layout and style" for a recurring deck is Deck; a brand-neutral skeleton alone is Layout; a communication method without identity or roster is Style; identity alone is Brand. Ask one discriminator only when the requested artifact is genuinely ambiguous. Once selected, never reopen kind selection inside the child's gate, execute two children for one workspace, or blend schemas. Shared kind and workspace model: [`templates/README.md`](../templates/README.md); application: [`apply-template-workspace`](./stages/apply-template-workspace.md).
-
-## Process Overview
-
-```
-Reference Bundle Intake & Analysis → Fact-Based Brief Proposal → User Confirmation Gate → Preflight + Invoke Selected Child → Validate Child Output → [Prototype Review Round: Layout/Deck] → [Review PPTX: optional for one Master, required for multi-Master] → [Register Library Index] → Output
-```
 
 **No final template directory, template SVG, or Design Spec may be written until `[TEMPLATE_BRIEF_CONFIRMED]` is emitted in Step 3.** Reference-analysis intermediates (import workspaces under `/tmp/`) are not subject to this gate.
 
@@ -69,9 +63,9 @@ Run every applicable branch for the bundle (one source, several files, mixed typ
 
 Future decks need not keep source page count/order.
 
-### 1A. `.pptx` reference
+### 1A. `.pptx` reference (single or multiple)
 
-Run `pptx_template_import.py "<reference.pptx>" -o "<import_workspace>"` (without `-o` the workspace lands beside the source file); the workspace it produces and each artifact's role are [`template-tools.md`](../scripts/docs/template-tools.md). Type A is the canonical mirror path; in `standard` / `fidelity`, imported facts do not define output topology. Never copy lossless or flat pages into `templates/`. For Type A `mirror`, run the unchanged importer output through the [mirror publication tools](../scripts/docs/template-tools.md#mirror-publication); authored modes never use the materializer.
+Run `pptx_template_import.py "<reference.pptx>" -o "<import_workspace>"` (without `-o` the workspace lands beside the source file; when the user supplies **two or more** reference `.pptx` decks, import each into its own separate `<import_workspace>/<slug>/` directory so their manifests, layouts, and assets never overwrite one another, then resolve in Step 2 whether they synthesize one shared system or split roles — e.g., Deck A for palette/identity, Deck B for layout rhythm — and which conflicts are resolved vs left `unrestricted`). The workspace it produces and each artifact's role are [`template-tools.md`](../scripts/docs/template-tools.md). Type A is the canonical mirror path (single coherent source deck only); in `standard` / `fidelity`, imported facts do not define output topology. Never copy lossless or flat pages into `templates/`. For Type A `mirror`, run the unchanged importer output through the [mirror publication tools](../scripts/docs/template-tools.md#mirror-publication); authored modes never use the materializer.
 
 **Explicit complex-SVG picture normalization** (`standard` / `fidelity` only): when one imported native group is deliberately retained as one complex SVG picture rather than rebuilt as editable paths, select its exact id in the layered IR with `extract_svg_pictures.py ... --select "<group_id>" --resource-root "<import_workspace>" --images-dir "<import_workspace>/picture-assets" --inplace` (repeat `--select` for independent siblings; select the outer group when an ancestor carries a transform, style, clip, or opacity). If chosen for a Master or Layout, copy the asset into the image pool and author the fixed atom as a direct `<image data-pptx-layer="master|layout">`. This is a semantic decision, never automatic, never by repetition, never a way to infer ownership. Not for placeholders, individual native shapes, table/chart fallbacks, icon placeholders, authored presets, or `mirror`.
 
@@ -82,7 +76,7 @@ Run `pptx_template_import.py "<reference.pptx>" -o "<import_workspace>"` (withou
 | `standard` / `fidelity` | `analysis/manifest.json`, exported resources, `svg/inheritance.json`, `authoring_summary.json`, and the cleaned layered IR — every Master and Layout, including Layouts unused by any sample slide, plus every Slide under `fidelity` or enough Slides to settle direction and assets under `standard`; flat pages are optional spot checks; never `authoring_manifest.json` |
 | `mirror` | Source summaries and asset evidence needed for reuse and Design Spec judgment; tools consume the complete import workspace |
 
-Use manifest facts for orientation and screenshots or the original PPTX only for visual cross-checking; never bulk-read opaque payload. When bringing a reference into project scope for analysis, use `project_manager.py import-sources --no-image-propagation` to retain extracted bitmaps under `sources/`; adopt identity assets into `images/` deliberately before Step 4.
+Use manifest facts for orientation and screenshots or the original PPTX only for visual cross-checking; never bulk-read opaque payload. When bringing a reference into project scope for analysis, use `project_manager.py import-sources --no-image-propagation` to retain extracted bitmaps under `sources/`; stage candidate identity assets during analysis and adopt confirmed assets into `images/` only after Step 4 preflight.
 
 **Mirror gate**: the [publisher](../scripts/docs/template-tools.md#mirror-publication) verifies the reachable source graph; a failing receipt blocks publication. Report source limitations from its output.
 
@@ -120,7 +114,7 @@ Extract the source's observable operating rules — not generic design advice �
 
 ### 1D. Text, document, website, and asset references
 
-Direct chat text is valid input. Read Markdown/TXT directly; convert documents/URLs with `source_to_md.py "<file_or_URL_or_dir>" -o "<text_analysis_workspace>"`; inventory supplied logo/icon/font assets (raster assets also enter the Type C pass; page/template SVGs may enter Type B). Never infer licensing, official status, or native structure from filenames. Text and assets never supply Master/Layout topology.
+Direct chat text is valid input. Read Markdown/TXT directly; convert documents/URLs with `source_to_md.py "<file_or_URL_or_dir>" -o "<text_analysis_workspace>/"` (keep trailing `/` for a new output directory); inventory supplied logo/icon/font assets (raster assets also enter the Type C pass; page/template SVGs may enter Type B). Never infer licensing, official status, or native structure from filenames. Text and assets never supply Master/Layout topology.
 
 | Extract only what the source states | Content |
 |---|---|
@@ -139,7 +133,7 @@ Skip analysis; Step 2 lists every Required item as `[decision]`. Create Brand ma
 
 ## Step 2: Fact-Based Brief Proposal
 
-Compose one concise natural-language proposal, in the user's language, describing the intended result with every material value labelled. Present one recommended creation plan — never a menu of modes, fidelity levels, or checklists; map a request such as "restore it as-is", "extract a reusable master and layouts", or "keep the style but redesign it" (in any language) directly into the plan. Ask a follow-up only when a missing decision would materially change the artifact. Technical IDs appear only in a compact audit note.
+Compose one concise natural-language proposal, in the user's language, describing the intended result with every material value labelled — **explicitly separating what this template locks (`restricted`) from dimensions intentionally left open (`unrestricted`) for downstream Generate**. Present one recommended creation plan — never a menu of modes, fidelity levels, or checklists; map a request such as "restore it as-is", "extract a reusable master and layouts", or "keep the style but redesign it" (in any language) directly into the plan. Never invent fake locks (such as voice, icon style, catalog seeds, or review checklists) for dimensions the user did not ask the template to constrain. Ask a follow-up only when a missing decision would materially change the artifact. Technical IDs appear only in a compact audit note.
 
 | Label | Meaning |
 |---|---|
@@ -148,42 +142,19 @@ Compose one concise natural-language proposal, in the user's language, describin
 | `[decision]` | Explicit user-authored, in chat, pasted text, or a brief file |
 | `[derived]` | Internal execution value recorded for provenance, never a user choice |
 
-| Field | Must show |
+| Item | Scope / Provenance & Rule |
 |---|---|
-| Output scope | Recommended `library` plus `project`; same schema and asset routing, different parent path, spec filename, and registration |
-| Target project | `project` only: the exact initialized workspace path |
-| Selected child | Echo the dispatched child; never reopen kind selection |
-| Method and direction | Style only: portable method, evidence discipline, page-role vocabulary, information design, visual defaults, image/icon direction, review focus — no current audience/outcome, page order/count, canvas, or prototype plan |
-| Category | Layout/Deck: one discovery category (Deck `brand` / `general` / `scenario` / `government` / `special`; Layout without `brand`); a Layout scenario category records geometric fit only |
-| Application context | Deck only: recurring family, likely audiences/outcomes, delivery assumptions, representative roles — descriptive, not future-use policy |
-| Theme direction | Layout/Deck: light/dark/mixed in plain language (Brand records identity colors instead) |
-| Canvas | Layout/Deck: the recommended canvas with exact pixels and `viewBox`; no same-ratio alternatives unless asked or genuinely ambiguous |
-| Creation plan | Layout/Deck: what is preserved, what is rebuilt, how broad the roster is, how native structure is handled; `replication_mode` is derived from this prose after confirmation |
-| Native structure plan | Layout/Deck: compact `standard`, broader `fidelity`, or source-reachable `mirror`; every authored Layout needs a Slide prototype; reject duplicate Masters |
-| Asset bundling | Brand/Layout/Deck: included assets plus excluded candidates with a one-line reason; Style records textual provenance only |
-
-**Items to surface**:
-
-| Item | Provenance / rule |
-|---|---|
-| Output scope and target project | `[decision]` |
-| Template ID | `[decision]`, or a filesystem-safe ASCII slug `[suggested]`; the library index key |
-| Display name | `[decision]` when supplied, otherwise `[suggested]`; for Type A often from `analysis/manifest.json.source.name` |
-| Category | Per the field table |
-| Applicable scenarios | Brand identity use cases; Style broad best-fit context without binding audience/outcome; Layout supported content shapes and delivery settings without communication ownership; Deck recurring situations |
-| Deck application context and representative roles | Deck only |
-| Identity / method / structural summary | Per kind |
-| Style method, visual-system defaults, review focus | Defaults are overrideable seeds, never identity truth or Stage-2 locks; review focus applies only if the user enables visual review |
-| Theme mode and canvas | A/B `[fact]`, C `[suggested]`, D `[fact]` / `[decision]` / `[suggested]`, E `[decision]` with default `ppt169` `1280x720` |
-| Internal creation strategy | `[derived]` |
-| Native structure facts (A / structured B) | `[fact]`: master/layout counts, parentage, assignments, placeholder identities, multi-master status |
-| Structure ownership plan and per-page reference treatment | `[derived]` |
-| Basic norms, reference source | As extracted |
-| Theme color and fonts | Brand/Deck only; C fonts are never derivable |
-| Design style | Required for Style as an overrideable seed |
-| Assets list | Never for Style |
-| Keywords | 3–5 tags; not for Brand |
-| Type A Layout/Deck additions | The authoring documents the derived strategy requires, a one-line source Master/Layout summary, and whether source structure facts will be preserved or used only as evidence |
+| Output scope & target project | `[decision]`: `library` (default) or `project` with exact initialized workspace path (same schema/asset routing; different parent path, spec filename, registration) |
+| Selected child | Echo dispatched child; never reopen kind selection |
+| Template ID & display name | ID `[decision]` or ASCII slug `[suggested]` (library index key); display name `[decision]` or `[suggested]` (Type A often from `analysis/manifest.json.source.name`) |
+| Category | Layout/Deck: `general` / `scenario` / `government` / `special` (Deck adds `brand`; Layout `scenario` is geometric fit only) |
+| Applicable scenarios & summary | Brand identity use cases; Style best-fit context without binding audience/outcome; Layout content shapes & delivery settings; Deck recurring family, likely audiences/outcomes, delivery assumptions & representative roles (descriptive, not future-use policy) |
+| Style method, defaults & review focus | Style only: portable argument/evidence rules, page-role vocabulary, overrideable visual/image/icon defaults (never identity truth or Stage-2 locks), advisory review focus |
+| Theme direction & canvas | Layout/Deck: light/dark/mixed + exact pixels & `viewBox` (A/B `[fact]`, C `[suggested]`, D `[fact]/[decision]/[suggested]`, E `[decision]` default `ppt169` `1280x720`; no same-ratio menu unless ambiguous). For non-standard `custom` canvases, disclose before Step 3 that `library` registration accepts registered canvases only and a shadowed `custom` Deck cannot coexist beside a Layout in the same project root (use a separate project root; never distort mirror geometry) |
+| Theme colors & fonts | Brand/Deck only (`[fact]` / `[decision]` / `[suggested]`; C fonts are never derivable) |
+| Creation & native structure plan | Layout/Deck `[derived]`: prose describing preservation vs rebuild, roster breadth (`standard` / `fidelity` / `mirror`), how per-page reference material will be handled, which authoring documents a Type A strategy needs, Master/Layout ownership (reject duplicate Masters; every authored Layout needs a Slide prototype), and Type A source Master/Layout summary + whether source structure facts are preserved or evidence-only |
+| Native structure facts & basic norms | A / structured B `[fact]`: master/layout counts, parentage, assignments, placeholder identities, multi-master status, plus extracted norms & reference source |
+| Asset bundling & keywords | Brand/Layout/Deck: included assets + excluded candidates with 1-line reason (Style: textual provenance only); 3–5 keywords (not for Brand) |
 
 **Persist the portable brief into `<design_spec_path>`** in Step 4 as YAML frontmatter with the child ID key (`brand_id` / `style_id` / `layout_id` / `deck_id`) and only child-owned fields: Brand its identity schema; Style only `style_id`, `kind`, `summary`, `keywords`; Layout/Deck the confirmed portable fields (`kind`, `category`, `summary`, `keywords`, `primary_color` for deck, `page_types` for layout, `canvas_format`, `canvas_width`, `canvas_height`, `canvas_viewbox`, `source_viewbox`, `replication_mode`, `native_structure_mode`, …). Never persist a generic `template_id`, `output_scope`, or `target_project`. In library scope `register_template.py` reads this frontmatter in Step 7.
 
@@ -200,10 +171,10 @@ Before emitting the marker, all of these hold:
 | All | Every Required item shown with provenance; one natural-language plan, no mode menu; internal IDs absent or confined to an audit note; the user replied with corrections or acceptance; scope confirmed (project with an explicit initialized path); every channel analyzed or explicitly excluded with conflicts surfaced; child-specific norms surfaced or marked N/A; library metadata complete enough to register, or project scope with no registration planned |
 | Layout/Deck | The canvas is fixed; the strategy matches the evidence (`fidelity` needs A/B, `mirror` needs A, C/D/E permit only `standard`; Layout mirror evidence is brand/application-neutral); structure ownership explicit |
 | Mirror | Every source Slide and reachable chain valid and context-complete, with omitted identities and missing facts reported |
-| Style | Method, vocabulary, evidence rules, defaults, direction, and review focus confirmed with project-specific context; identity/structure N/A |
-| Deck | Application context understood without turning it into policy |
+| Style | Overview plus the specific direction dimensions to lock confirmed (omitted sections stay unrestricted); identity/structure N/A |
+| Deck | Application context understood without turning it into policy; locked vs unrestricted identity dimensions explicit |
 | Layout | No application or identity leaked |
-| Brand | All identity fields confirmed; canvas/replication/structure N/A |
+| Brand | Overview plus the specific identity dimensions to lock confirmed (omitted sections stay unrestricted); canvas/replication/structure N/A |
 
 ---
 
@@ -219,7 +190,7 @@ Before emitting the marker, all of these hold:
 |---|---|
 | Paths | Resolve `<design_spec_path>` and every destination |
 | `library` | Confirm `templates/` is empty |
-| `project` | Reject a bare `design_spec.md`, an existing spec of the selected kind, or an invalid qualified-name set (distinct kinds coexist; Layout owns structure when present; adding Layout beside Deck replaces the Deck structural payload only after isolated validation) |
+| `project` | Reject a bare `design_spec.md`, an existing spec of the selected kind, an invalid qualified-name set, a pre-existing SVG roster in the active Layout/Deck authoring root, or a shadowed `canvas_format: custom` Deck coexisting beside a Layout (use a separate project root; distinct non-conflicting kinds coexist; adding Layout beside a registered-canvas Deck stages in an isolated root and replaces the Deck structural payload only after validation) |
 | Assets | Resolve every bitmap and vector filename and confirm nothing overwrites an existing file in `images/` or `icons/imported/` |
 | Review PPTX | Check its destination when requested or multi-Master |
 
@@ -242,10 +213,8 @@ Before emitting the marker, all of these hold:
 
 | Mode | Final SVG authority | Structure behavior |
 |---|---|---|
-| `standard` / `fidelity` | Newly authored SVGs from the brief and complete source evidence | Author a compact or broader useful Master/Layout/slot system; never retain identities merely because they exist. Use the compact canonical `<g>` from `preset_shape_svg.py` when one registered preset expresses one object (paint from the brief and spec; add only the registered structural attributes after insertion; geometry or paint changes require a new render); Template_Designer decides any `shape_boolean_svg.py` use under [`native-shape-authoring.md`](../references/native-shape-authoring.md) §6 |
-| `mirror` | Unchanged Type-A importer workspace | Run the [publication chain](../scripts/docs/template-tools.md#mirror-publication); the model completes Design Spec judgment and reports source limitations |
-
-For Type A `mirror`, follow [Mirror publication](../scripts/docs/template-tools.md#mirror-publication) into a workspace with no existing roster. The materializer writes the factual Design Spec skeleton; Template_Designer completes its TODOs before registration.
+| `standard` / `fidelity` | Newly authored SVGs from the brief and complete source evidence | Author a compact or broader useful Master/Layout/slot system without retaining source identities merely because they exist; apply [`template-designer.md`](../references/template-designer.md) and [`native-shape-authoring.md`](../references/native-shape-authoring.md) for presets and Booleans |
+| `mirror` | Unchanged Type-A importer workspace | Publish into a roster-free workspace through [Mirror publication](../scripts/docs/template-tools.md#mirror-publication); complete the tool-written Design Spec TODOs (in `project` scope rename `design_spec.<kind>.TODO.md` to `design_spec.<kind>.<id>.md`, and for Layout strip non-Layout §§I–III per `create-layout.md`) and report source limitations |
 
 **Hard rule — multi-Master package boundary**: more than one Master is valid only when `mirror` preserves a source graph or an authored template intentionally defines distinct reusable design families — never one Master per Layout or equivalent duplicates. Every Master owns at least one emitted Layout and every Layout is selected by at least one prototype.
 
@@ -258,14 +227,12 @@ Never encode package repair in SVGs. Do not package `native_structure.json` or `
 
 **Sprite-sheet preservation**: PPTX-exported assets are often sprite sheets cropped through nested `<svg viewBox>` wrappers around `<image width="1" height="1">`; that nesting is load-bearing geometry — preserve the exact `viewBox` crop and outer placement, never flatten to one `<image>` with direct geometry. If an asset's pixel aspect differs from its on-page aspect, it is a sprite.
 
-**Mirror publication (A only)**: execute [Mirror publication](../scripts/docs/template-tools.md#mirror-publication) on unchanged importer output; review the result and complete the Design Spec judgment.
-
 | Mirror detail | Rule |
 |---|---|
 | Filenames | `<NNN>_<page_type>.svg` (3-digit source order; type from `pageTypeCandidates`, else `content`) |
 | Assets | Route through the common contract — media from `<import_workspace>/images/` copied once into `images/` with `../images/<name>` references and semantic directories for audio/video/payloads, keeping stable source asset identity |
 | Decoration vectors | Copy once to `icons/imported/` as `<use data-icon="imported/<name>" data-pptx-asset-role="decoration"/>` (never `templates/icons/`, never inlined by hand) |
-| Spec | Write `<design_spec_path>` per template-designer §1; for mirror, finish the tool-generated skeleton. `replication_mode: mirror` records creation, never a 1:1 downstream sequence |
+| Spec | Finish the tool-generated skeleton per `template-designer.md` §1 (`replication_mode: mirror` records creation, never a 1:1 downstream sequence) |
 
 **Expected outputs**: `<design_spec_path>` with package-specific rules only (deck: descriptive Overview, Color Scheme, Signature Elements, factual Page Roster, conditional Typography / Assets / Overrides; layout: structure-owned Signature Elements and Page Roster only) and no restated generic constraints; the roster per template-designer; conventional `{{...}}` placeholder vocabulary with a `placeholders:` frontmatter override when a style legitimately differs (indexed TOC pattern, never one-off families); each SVG carrying the native contract of [`pptx-structure-interface.md`](../references/pptx-structure-interface.md) §2; optional assets under the common routing.
 
@@ -280,10 +247,10 @@ Never encode package repair in SVGs. Do not package `native_structure.json` or `
 **Create Layout / Create Deck**: `<template_source>` is the active authoring root's `templates/`. `ls` it and the `images/` / `icons/` roots, then run read-only validation (Template_Designer writes canonical compact SVG directly; mirror normalizes in memory; authored-preset and native record frames stay unchanged):
 
 ```bash
-python3 skills/ppt-master/scripts/svg_quality_checker.py "<template_source>" --template-mode --canonical-authoring --format <canvas_format>
+python3 "${SKILL_DIR}/scripts/svg_quality_checker.py" "<template_source>" --template-mode --canonical-authoring [--format <registered_canvas_format>]
 ```
 
-Checker behavior in template mode: [`template-tools.md`](../scripts/docs/template-tools.md#svg_quality_checkerpy---template-mode). It validates the authoring contract; Theme ownership, package IDs, and registrations are verified by Step 6.
+Omit `--format` when `canvas_format` is `custom` (checker validates against spec `viewBox`; never pass `--format custom`). In `library` scope also run `register_template.py <id> --kind layout|deck --dry-run` before Step 7. Checker behavior in template mode: [`template-tools.md`](../scripts/docs/template-tools.md#svg_quality_checkerpy---template-mode). It validates the authoring contract; Theme ownership, package IDs, and registrations are verified by Step 6.
 
 **Checklist**:
 
@@ -311,9 +278,9 @@ Layout/Deck only; Brand and Style skip it. Step 3 confirmed scope from a brief, 
 **Trigger — Layout/Deck only**: a requested PowerPoint review file, or a validated roster declaring more than one unique Master key (required even without a request). Brand and Style always skip it.
 
 ```bash
-python3 skills/ppt-master/scripts/template_preview_pptx.py "<authoring_workspace>"            # exports/<template_id>_template_preview.pptx
-python3 skills/ppt-master/scripts/template_preview_pptx.py "<authoring_workspace>" --native-charts-and-tables -o "<authoring_workspace>/exports/<template_id>_template_preview_native.pptx"   # explicit native review; typed chart/table slots already compile natively in the default run
-python3 skills/ppt-master/scripts/template_preview_pptx.py "<authoring_workspace>" --force    # intentional replacement after a fix
+python3 "${SKILL_DIR}/scripts/template_preview_pptx.py" "<authoring_workspace>"            # exports/<template_id>_template_preview.pptx
+python3 "${SKILL_DIR}/scripts/template_preview_pptx.py" "<authoring_workspace>" --native-charts-and-tables -o "<authoring_workspace>/exports/<template_id>_template_preview_native.pptx"   # explicit native review; typed chart/table slots already compile natively in the default run
+python3 "${SKILL_DIR}/scripts/template_preview_pptx.py" "<authoring_workspace>" --force    # intentional replacement after a fix
 ```
 
 Copy a requested/required review artifact into the target project's `exports/` during a staged install.
@@ -336,7 +303,7 @@ A multi-Master failure blocks registration and completion; an unrequested one-Ma
 
 | Scope | Action |
 |---|---|
-| `library` | After Step 5.1 (and Step 6 when requested or required), run `python3 skills/ppt-master/scripts/register_template.py <template_id> --kind brand|style|deck|layout` to update `templates/local/<kind_dir>/<kind_dir>_index.json`; leave built-in workspaces and Git-tracked indexes unchanged |
+| `library` | After Step 5.1 (and Step 6 when requested or required), run `python3 "${SKILL_DIR}/scripts/register_template.py" <template_id> --kind brand|style|deck|layout` to update `templates/local/<kind_dir>/<kind_dir>_index.json`; leave built-in workspaces and Git-tracked indexes unchanged |
 | `project` | Skip the registrar, edit no index or README, and report `Not registered (project workspace)` |
 
 Selection follows [`routing.md`](./routing.md) §7. Frontmatter examples live in the child workflows. Official built-in maintenance requires an explicit maintainer request and `--builtin`; registrar behavior and bulk rebuilding are in [`template-tools.md`](../scripts/docs/template-tools.md#register_templatepy).
@@ -370,15 +337,11 @@ Selection follows [`routing.md`](./routing.md) §7. Frontmatter examples live in
 
 Brand lists the spec plus real identity assets; Style lists only its spec; both state `SVG roster: N/A` and `Native structure: N/A`, and Style adds `Visual review trigger: N/A (advisory focus only)`.
 
-**Handoff**: the exact `<template_workspace>/` root is the current-conversation handoff to Generate Step 3: it appears as the specified candidate, defaults Stage 1 to template mode, and is preselected only when it is the sole root. After Stage 1 confirms it, application resolves its spec(s), ignores `exports/`, and authors new `svg_output/` pages — neither the reference nor the prototypes are upgraded in place, and any older flat or legacy package is evidence only.
+**Handoff**: the exact `<template_workspace>/` root is the current-conversation handoff to Guided Mode Step 3 (appearing as the specified candidate, defaulting Stage 1 to template mode, preselected only when it is the sole root) or Quick Mode §2 (validated and installed directly via [`apply-template-workspace`](./stages/apply-template-workspace.md)). After selection/installation, application resolves its spec(s), ignores `exports/`, and authors new `svg_output/` pages — neither the reference nor the prototypes are upgraded in place, and any older flat or legacy package is evidence only.
 
 ---
 
 ## Notes
 
-1. Layout/Deck load [`shared-standards-core.md`](../references/shared-standards-core.md) and [`pptx-structure-interface.md`](../references/pptx-structure-interface.md), plus [`svg-effects.md`](../references/svg-effects.md) only when the design uses those effects; Brand and Style author no SVG and load none. Never restate these contracts in a template spec.
-2. Deck SVGs use the spec's §II Color Scheme; Layout owns no identity colors; Style owns only overrideable defaults.
-3. Theme/Master/Layout/Placeholder are compiled PowerPoint objects, not template kinds: Layout owns topology and placement, Brand identity values and assets, Style portable direction, Deck descriptive application context.
-4. Placeholders use `{{}}` with the canonical names in [template-designer.md §4](../references/template-designer.md#4-placeholder-reference-canonical-convention-overridable-per-template), overridden per template through `placeholders:` frontmatter.
-5. A library template is discoverable only after Step 7; a project workspace stays out of the catalog and is consumed as an exact `explicit` root. Stage 1 confirms communication plus free design/template use together; only a non-free confirmed selection installs a workspace before Stage 2.
-6. The review PPTX is derived local evidence, generated on request and always for multi-Master; Brand and Style never generate it.
+1. Layout/Deck load [`shared-standards-core.md`](../references/shared-standards-core.md) and [`pptx-structure-interface.md`](../references/pptx-structure-interface.md), plus [`native-shape-authoring.md`](../references/native-shape-authoring.md) and [`preset-shape-vocabulary.md`](../references/preset-shape-vocabulary.md) for `standard`/`fidelity` (Step 4), [`svg-effects.md`](../references/svg-effects.md) for advanced effects, and [`native-data-interface.md`](../references/native-data-interface.md) for preset patterns or typed `chart`/`table` slots; Brand and Style author no SVG and load none. Never restate these contracts in a template spec.
+2. Deck SVGs use §II Color Scheme, Layout owns no identity colors, Style owns only overrideable defaults; placeholders follow [template-designer.md §4](../references/template-designer.md#4-placeholder-reference-canonical-convention-overridable-per-template) unless overridden via `placeholders:` frontmatter.

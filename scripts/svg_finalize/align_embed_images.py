@@ -296,7 +296,6 @@ def _encode_pil_to_data_uri(
             save_kwargs['quality'] = 85 if compress else 95
             save_kwargs['optimize'] = True
         elif pil_format == 'PNG':
-            # compress=True 时使用 optimize=True；避免重复二次压 PNG
             if compress:
                 save_kwargs['optimize'] = True
         prepared.save(buf, **save_kwargs)
@@ -343,11 +342,12 @@ def _set_href(image: ET.Element, value: str) -> None:
 def _nested_crop_image_ids(root: ET.Element) -> set[int]:
     """Return child image identities from valid nested crop transports."""
     image_ids: set[int] = set()
+    parents = {id(child): node for node in root.iter() for child in node}
     for elem in root.iter(f'{{{SVG_NS}}}svg'):
         if elem is root:
             continue
         try:
-            crop = parse_project_nested_svg_crop(elem)
+            crop = parse_project_nested_svg_crop(elem, parents)
         except ValueError:
             continue
         image_ids.add(id(crop.image))

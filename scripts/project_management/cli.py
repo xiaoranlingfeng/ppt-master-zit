@@ -5,9 +5,14 @@ Usage:
     python3 scripts/project_manager.py init <project_name> [--format <registered_format>]
         [--dir <path>] [--quick-generate]
     python3 scripts/project_manager.py import-sources <project_path> <source1> [<source2> ...] [--move | --copy]
+    python3 scripts/project_manager.py inspect-reference <project_path> <ref.pptx> [...] [--skip-preview] [--json]
     python3 scripts/project_manager.py scaffold-spec <project_path>
     python3 scripts/project_manager.py scaffold-lock <project_path>
+    python3 scripts/project_manager.py compile-lock <project_path> [--json]
+    python3 scripts/project_manager.py reconstruct-spec <project_path> [--output-dir DIR] [--json]
     python3 scripts/project_manager.py validate <project_path>
+    python3 scripts/project_manager.py next-commands <project_path> [--stage STAGE]
+    python3 scripts/project_manager.py quick-verify <project_path> [--mode {auto,quick,guided}] [--json]
     python3 scripts/project_manager.py info <project_path>
     python3 scripts/project_manager.py page-context <project_path> P07 [--record-usage]
     python3 scripts/project_manager.py page-context-report <project_path>
@@ -40,6 +45,8 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
+from . import quick_verify
+from .commands import COMMAND_STAGES, next_commands, next_commands_hint
 from .page_context import (
     build_page_context,
     page_context_usage_report,
@@ -107,7 +114,7 @@ IMAGE_ASSET_SUFFIXES = BITMAP_IMAGE_SUFFIXES | {
 }
 DEFERRED_CANVAS_MESSAGE = (
     "Canvas is determined during authoring and recorded in spec_lock.md "
-    "(Default) or the first SVG (Quick)."
+    "(Guided Mode) or the first SVG (Quick Mode)."
 )
 
 
@@ -457,7 +464,8 @@ class ProjectManager:
                     "- `analysis/`: machine-extracted intermediate analysis (PPTX intake, image_analysis.csv) — the pipeline's canonical must-read source/asset facts\n"
                     "- `validation/`: cold workflow audit log, SVG quality reports, and PPTX postflight audit reports\n"
                     "- `exports/`: final native DrawingML pptx deliverables only (timestamped); `_native_charts_tables.pptx` name with `--native-charts-and-tables`, `_narrated.pptx` name when narration audio is embedded\n"
-                    "- `backup/<timestamp>/`: svg_output/ archive (always written in default-flow mode; safe to delete old timestamps)\n"
+                    "- `backup/<timestamp>/`: svg_output/ archive for exports to the default output path "
+                    "(safe to delete old timestamps)\n"
                 ),
                 encoding="utf-8",
             )
@@ -750,68 +758,59 @@ class ProjectManager:
         self,
         images_dir: Path,
         source_file: Path,
-        namespace: str,
-        existing_manifest: dict[str, dict],
         occupied_names: set[str],
+        namespace: str = "",
+        existing_manifest: dict[str, dict] | None = None,
     ) -> str:
-        """Return a short unique image filename for the runtime image pool."""
+        """Allocate a case-insensitive key, reusing an identical converter asset."""
+        if not occupied_names:
+            occupied_names.update(path.name.casefold() for path in images_dir.iterdir())
         candidate = images_dir / source_file.name
-        if candidate.name.casefold() not in occupied_names:
-            return source_file.name
-        try:
-            meta = existing_manifest.get(candidate.name, {})
-            if (
-                meta.get("source_namespace") == namespace
-                and candidate.is_file()
-                and filecmp.cmp(source_file, candidate, shallow=False)
-            ):
-                return candidate.name
-        except OSError:
-            pass
-
-        stem = source_file.stem
-        suffix = source_file.suffix
         counter = 2
-        while True:
-            candidate = images_dir / f"{stem}_{counter}{suffix}"
-            if candidate.name.casefold() not in occupied_names:
-                return candidate.name
+        while candidate.name.casefold() in occupied_names:
             try:
-                meta = existing_manifest.get(candidate.name, {})
+                meta = existing_manifest.get(candidate.name, {}) if existing_manifest else {}
                 if (
                     meta.get("source_namespace") == namespace
+                    and not candidate.is_symlink()
                     and candidate.is_file()
                     and filecmp.cmp(source_file, candidate, shallow=False)
                 ):
                     return candidate.name
             except OSError:
                 pass
+            candidate = images_dir / f"{source_file.stem}_{counter}{source_file.suffix}"
             counter += 1
+        occupied_names.add(candidate.name.casefold())
+        return candidate.name
 
-    def _propagate_image_assets(self, asset_dir: Path, project_dir: Path) -> None:
+    def _propagate_image_assets(
+        self, asset_dir: Path, images_dir: Path, occupied_names: set[str],
+    ) -> dict[str, str]:
         """Copy converter-generated image assets and manifest into project images/.
 
         Filenames are preserved when possible because source Markdown commonly
         uses short names that are meaningful in context. Only real collisions
-        receive a compact numeric suffix.
+        receive a compact numeric suffix. Return source names mapped to runtime names.
         """
         manifest_path = asset_dir / "image_manifest.json"
         if not manifest_path.is_file():
-            return
+            return {}
 
         try:
             source_payload = json.loads(manifest_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             print(f"[WARN] Cannot read image manifest {manifest_path}: {exc}")
-            return
+            return {}
         try:
             source_data = _validate_image_manifest(source_payload, manifest_path)
         except RuntimeError as exc:
             print(f"[WARN] {exc}")
-            return
+            return {}
 
-        images_dir = project_dir / "images"
         namespace = self._namespace_from_asset_dir(asset_dir)
+        if images_dir.is_symlink():
+            raise RuntimeError(f"Expected an unlinked images directory at {images_dir}")
         destination_manifest = images_dir / "image_manifest.json"
         existing_data = _read_existing_image_manifest(destination_manifest)
         images_dir.mkdir(parents=True, exist_ok=True)
@@ -820,14 +819,8 @@ class ProjectManager:
             item["filename"]: item
             for item in existing_data
         }
-        occupied_names = {
-            path.name.casefold()
-            for path in images_dir.iterdir()
-            if path.is_file()
-        }
         rename_map: dict[str, str] = {}
 
-        copied_count = 0
         for source_file in sorted(asset_dir.iterdir()):
             if not source_file.is_file():
                 continue
@@ -836,16 +829,14 @@ class ProjectManager:
             new_name = self._image_destination_name(
                 images_dir,
                 source_file,
+                occupied_names,
                 namespace,
                 existing_manifest,
-                occupied_names,
             )
             destination = images_dir / new_name
             if source_file.resolve() != destination.resolve():
                 shutil.copy2(source_file, destination)
-            occupied_names.add(new_name.casefold())
             rename_map[source_file.name] = new_name
-            copied_count += 1
 
         rebased_items: list[dict] = []
         for item in source_data:
@@ -861,14 +852,41 @@ class ProjectManager:
 
         self._merge_image_manifest(rebased_items, images_dir / "image_manifest.json")
         print(
-            f"Propagated {copied_count} image asset(s) + manifest "
-            f"from {asset_dir} → images/ (filenames unchanged; source_namespace {namespace!r} recorded in image_manifest.json)"
+            f"Propagated {len(rename_map)} image asset(s) + manifest "
+            f"from {asset_dir} → images/ (source_namespace {namespace!r} recorded in image_manifest.json)"
         )
+        return rename_map
 
-    def _propagate_companion_image_assets(self, markdown_path: Path, project_dir: Path) -> None:
-        asset_dir = markdown_path.with_name(f"{markdown_path.stem}_files")
-        if asset_dir.is_dir():
-            self._propagate_image_assets(asset_dir, project_dir)
+    def _plan_companion_imports(
+        self, items: list[str], markdowns: dict[int, Path], resolved: dict[str, Path],
+    ) -> tuple[list[str], dict[Path, dict[Path, Path]]]:
+        """Order Markdown before its explicit companions and retain their identities across moves."""
+        if not markdowns:
+            return items, {}
+        order_keys = [(i, True, 0) for i in range(len(items))]
+        first_input = {}
+        for i, item in enumerate(items):
+            if item in resolved:
+                first_input.setdefault(resolved[item], i)
+        overlaps = {}
+        for index, markdown in markdowns.items():
+            directory = self._companion_asset_dir(markdown)
+            if directory is None:
+                continue
+            root = directory.resolve()
+            members = {path.relative_to(root): path for path in first_input if path.is_relative_to(root)}
+            # A direct companion symlink may resolve outside the archived tree.
+            for link in directory.iterdir():
+                if link.is_symlink() and link.is_file() and link.resolve() in first_input:
+                    members[Path(link.name)] = link.resolve()
+            if members:
+                overlaps[markdown] = members
+                first_member = min(first_input[path] for path in members.values())
+                # At a shared position, outer bundles must move before nested Markdown and loose members.
+                order_keys[index] = (min(index, first_member), False, len(root.parts))
+
+        order = sorted(range(len(items)), key=order_keys.__getitem__)
+        return [items[i] for i in order], overlaps
 
     def _import_markdown_with_assets(
         self,
@@ -985,16 +1003,40 @@ class ProjectManager:
                 continue
             expanded_items.append(item)
 
-        explicit_markdown_stems = {
-            Path(item).stem
-            for item in expanded_items
+        markdowns = {
+            index: Path(item)
+            for index, item in enumerate(expanded_items)
             if not is_url(item)
-            and Path(item).exists()
             and Path(item).is_file()
             and Path(item).suffix.lower() in {".md", ".markdown"}
         }
+        explicit_markdown_stems = {path.stem for path in markdowns.values()}
+        resolved = {item: Path(item).resolve() for item in expanded_items if not is_url(item)}
+        ordered, overlaps = self._plan_companion_imports(expanded_items, markdowns, resolved)
+        archived_members: dict[Path, Path] = {}
+        propagated_images: set[Path] = set()
+        imported_images: set[Path] = set()
+        staged: dict[str, Path] = {}
+        images_dir = project_dir / "images"
+        occupied_names: set[str] = set()
+        if any(path.suffix.lower() in IMAGE_ASSET_SUFFIXES for path in resolved.values()):
+            from .imported_images import load_sources
 
-        for item in expanded_items:
+            # Detect damaged provenance before moving explicitly supplied originals.
+            load_sources(images_dir / "image_sources.json")
+
+        def record_companion(markdown: Path, archived: Path | None = None) -> None:
+            if archived is None:
+                archived = self._companion_asset_dir(markdown)
+            if archived is not None:
+                names = self._propagate_image_assets(archived, images_dir, occupied_names) if propagate_images else {}
+                staged.update({name: archived / source for source, name in names.items()})
+                for relative, original in overlaps.get(markdown, {}).items():
+                    archived_members[original] = archived / relative
+                    if relative.as_posix() in names:
+                        propagated_images.add(original)
+
+        for item in ordered:
             if is_url(item):
                 markdown_path = self._ensure_unique_path(
                     sources_dir / f"{derive_url_basename(item)}.md"
@@ -1015,11 +1057,18 @@ class ProjectManager:
                     continue
 
                 summary["markdown"].append(str(markdown_path))
-                if propagate_images:
-                    self._propagate_companion_image_assets(markdown_path, project_dir)
+                record_companion(markdown_path)
                 continue
 
-            source_path = Path(item)
+            input_path = Path(item)
+            suffix = input_path.suffix.lower()
+            original = resolved[item]
+            if suffix in IMAGE_ASSET_SUFFIXES and original in imported_images:
+                continue
+            archived_member = archived_members.get(original)
+            source_path = input_path
+            if archived_member is not None and not source_path.exists():
+                source_path = archived_member
             if not source_path.exists():
                 moved_home = next(
                     (
@@ -1050,7 +1099,7 @@ class ProjectManager:
                 and source_path.resolve().parent != PROJECTS_ROOT.resolve()
                 and _is_project_tree(source_path)
             )
-            if copy:
+            if copy or (archived_member is not None and source_path.resolve() == archived_member.resolve()):
                 effective_move = False
             elif inside_other_project and not move:
                 effective_move = False
@@ -1069,21 +1118,26 @@ class ProjectManager:
                     f"(not moved). Only sources under projects/ may be moved.",
                     file=sys.stderr,
                 )
-            elif inside_projects and not inside_other_project and not move and not copy:
+            elif effective_move and not inside_other_project and not move:
                 print(
                     f"note: {source_path} is under projects/; moved into the target "
                     f"project. Pass --copy to preserve it.",
                     file=sys.stderr,
                 )
-            suffix = source_path.suffix.lower()
+
+            if suffix in BITMAP_IMAGE_SUFFIXES and original in propagated_images:
+                # An equivalent archive leaves its input in place. An outside symlink
+                # may resolve to that same bitmap, but its directory entry is copy-only.
+                if effective_move and is_within_path(input_path.parent, PROJECTS_ROOT):
+                    input_path.unlink()
+                continue
 
             if suffix in {".md", ".markdown"}:
                 duplicate_markdown = self._find_equivalent_markdown(source_path, sources_dir)
                 if duplicate_markdown is not None:
                     if str(duplicate_markdown) not in summary["markdown"]:
                         summary["markdown"].append(str(duplicate_markdown))
-                    if propagate_images:
-                        self._propagate_companion_image_assets(duplicate_markdown, project_dir)
+                    record_companion(input_path, self._companion_asset_dir(duplicate_markdown))
                     # A moved source must leave projects/ even when its content
                     # already sits in the project under another name.
                     removed = ""
@@ -1123,13 +1177,12 @@ class ProjectManager:
                         moved_web_sources[web_sources] = target
                 if asset_dir is not None:
                     summary["assets"].append(str(asset_dir))
-                    if propagate_images:
-                        self._propagate_image_assets(asset_dir, project_dir)
+                    record_companion(input_path, asset_dir)
                 if note:
                     summary["notes"].append(note)
                 continue
 
-            archive_target = sources_dir / source_path.name
+            archive_target = sources_dir / input_path.name
             if source_path.resolve() != archive_target.resolve():
                 archive_target = self._ensure_unique_path(archive_target)
             canonical_markdown_path = archive_target.with_suffix(".md")
@@ -1172,11 +1225,15 @@ class ProjectManager:
                     f"{item}: archived as {archived_path.name} to avoid a filename or source-stem collision"
                 )
 
-            if suffix in BITMAP_IMAGE_SUFFIXES:
-                images_dir = project_dir / "images"
+            if suffix in IMAGE_ASSET_SUFFIXES and original not in propagated_images:
                 images_dir.mkdir(parents=True, exist_ok=True)
-                image_path = self._ensure_unique_path(images_dir / archived_path.name)
-                shutil.copy2(archived_path, image_path)
+                if original.parent == images_dir.resolve() and original.is_file():
+                    image_path = original
+                else:
+                    image_path = images_dir / self._image_destination_name(images_dir, archived_path, occupied_names)
+                    shutil.copy2(archived_path, image_path)
+                imported_images.add(original)
+                staged[image_path.name] = archived_path
                 summary["images"].append(str(image_path))
                 if image_path.name != archived_path.name:
                     summary["notes"].append(
@@ -1191,8 +1248,7 @@ class ProjectManager:
                     continue
                 if canonical_markdown_path.exists():
                     summary["markdown"].append(str(canonical_markdown_path))
-                    if propagate_images:
-                        self._propagate_companion_image_assets(canonical_markdown_path, project_dir)
+                    record_companion(canonical_markdown_path)
                     summary["notes"].append(
                         f"{item}: skipped PDF auto-conversion because {canonical_markdown_path.name} already exists"
                     )
@@ -1201,8 +1257,7 @@ class ProjectManager:
                 try:
                     self._import_pdf(archived_path, markdown_path)
                     summary["markdown"].append(str(markdown_path))
-                    if propagate_images:
-                        self._propagate_companion_image_assets(markdown_path, project_dir)
+                    record_companion(markdown_path)
                 except Exception as exc:  # pragma: no cover - summary path
                     summary["skipped"].append(f"{item}: PDF conversion failed ({exc})")
             elif suffix in PRESENTATION_SUFFIXES:
@@ -1220,8 +1275,7 @@ class ProjectManager:
                     continue
                 if canonical_markdown_path.exists():
                     summary["markdown"].append(str(canonical_markdown_path))
-                    if propagate_images:
-                        self._propagate_companion_image_assets(canonical_markdown_path, project_dir)
+                    record_companion(canonical_markdown_path)
                     summary["notes"].append(
                         f"{item}: skipped presentation auto-conversion because {canonical_markdown_path.name} already exists"
                     )
@@ -1230,8 +1284,7 @@ class ProjectManager:
                 try:
                     self._import_presentation(archived_path, markdown_path)
                     summary["markdown"].append(str(markdown_path))
-                    if propagate_images:
-                        self._propagate_companion_image_assets(markdown_path, project_dir)
+                    record_companion(markdown_path)
                 except Exception as exc:  # pragma: no cover - summary path
                     summary["skipped"].append(f"{item}: presentation conversion failed ({exc})")
             elif suffix in EXCEL_SUFFIXES:
@@ -1242,8 +1295,7 @@ class ProjectManager:
                     continue
                 if canonical_markdown_path.exists():
                     summary["markdown"].append(str(canonical_markdown_path))
-                    if propagate_images:
-                        self._propagate_companion_image_assets(canonical_markdown_path, project_dir)
+                    record_companion(canonical_markdown_path)
                     summary["notes"].append(
                         f"{item}: skipped Excel auto-conversion because {canonical_markdown_path.name} already exists"
                     )
@@ -1252,8 +1304,7 @@ class ProjectManager:
                 try:
                     self._import_excel(archived_path, markdown_path)
                     summary["markdown"].append(str(markdown_path))
-                    if propagate_images:
-                        self._propagate_companion_image_assets(markdown_path, project_dir)
+                    record_companion(markdown_path)
                 except Exception as exc:  # pragma: no cover - summary path
                     summary["skipped"].append(f"{item}: Excel conversion failed ({exc})")
             elif suffix in LEGACY_EXCEL_SUFFIXES:
@@ -1273,8 +1324,7 @@ class ProjectManager:
                     continue
                 if canonical_markdown_path.exists():
                     summary["markdown"].append(str(canonical_markdown_path))
-                    if propagate_images:
-                        self._propagate_companion_image_assets(canonical_markdown_path, project_dir)
+                    record_companion(canonical_markdown_path)
                     summary["notes"].append(
                         f"{item}: skipped document auto-conversion because {canonical_markdown_path.name} already exists"
                     )
@@ -1283,8 +1333,7 @@ class ProjectManager:
                 try:
                     self._import_doc(archived_path, markdown_path)
                     summary["markdown"].append(str(markdown_path))
-                    if propagate_images:
-                        self._propagate_companion_image_assets(markdown_path, project_dir)
+                    record_companion(markdown_path)
                 except Exception as exc:  # pragma: no cover - summary path
                     summary["skipped"].append(f"{item}: document conversion failed ({exc})")
             elif suffix == ".txt":
@@ -1292,6 +1341,12 @@ class ProjectManager:
                 summary["markdown"].append(str(markdown_path))
             else:
                 summary["notes"].append(f"{item}: archived only, no automatic conversion")
+
+        if staged:
+            from .imported_images import register_images
+
+            _validate_image_manifest([{"filename": name} for name in staged], images_dir / "image_sources.json")
+            summary["notes"].append(register_images(project_dir, staged))
 
         # Cleanup: only a projects-local source directory may be removed after
         # its files move into the target project. Every other location is copied
@@ -1366,9 +1421,11 @@ def build_parser() -> argparse.ArgumentParser:
   python3 scripts/project_manager.py init demo
   python3 scripts/project_manager.py init widescreen --format ppt169
   python3 scripts/project_manager.py import-sources projects/demo file.md
-  python3 scripts/project_manager.py scaffold-spec projects/demo_ppt169_20260718
-  python3 scripts/project_manager.py scaffold-lock projects/demo_ppt169_20260718
+  python3 scripts/project_manager.py inspect-reference projects/demo report.pptx --json
+  python3 scripts/project_manager.py quick-verify projects/demo --json
+  python3 scripts/project_manager.py compile-lock projects/demo
   python3 scripts/project_manager.py validate projects/demo
+  python3 scripts/project_manager.py reconstruct-spec projects/demo --json
   python3 scripts/project_manager.py info projects/demo
   python3 scripts/project_manager.py page-context projects/demo P07 --record-usage
   python3 scripts/project_manager.py page-context-report projects/demo
@@ -1393,8 +1450,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--quick-generate",
         action="store_true",
         help=(
-            "Create svg_output plus the validation workflow audit log and "
-            "omit README.md"
+            "Use Quick Mode. Create svg_output/ and the validation workflow "
+            "audit log and omit README.md"
         ),
     )
 
@@ -1416,6 +1473,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     mode.add_argument("--copy", action="store_true", help="Copy local source files")
 
+    inspect = subparsers.add_parser(
+        "inspect-reference", help="Inspect one-off visual references without importing content sources",
+    )
+    inspect.add_argument("project_path", type=Path, help="Existing project directory")
+    inspect.add_argument("references", type=Path, nargs="+", metavar="ref.pptx", help="Reference decks")
+    inspect.add_argument("--skip-preview", action="store_true", help="Skip LibreOffice rendering")
+    inspect.add_argument("--json", action="store_true", help="Print one compact JSON receipt")
+
     scaffold_spec = subparsers.add_parser(
         "scaffold-spec",
         help="Create design_spec.md from the versioned scaffold",
@@ -1428,8 +1493,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
     scaffold_lock.add_argument("project_path", help="Project directory")
 
+    compile_parser = subparsers.add_parser(
+        "compile-lock", help="Compile design_spec.md into spec_lock.md atomically",
+    )
+    compile_parser.add_argument("project_path", type=Path, help="Project directory")
+    compile_parser.add_argument("--json", action="store_true", help="Print a JSON receipt")
+
+    reconstruct = subparsers.add_parser(
+        "reconstruct-spec", help="Archive observed slides as design_spec.as-built.md",
+    )
+    reconstruct.add_argument("project_path", type=Path, help="Project with finished svg_output slides")
+    reconstruct.add_argument("--output-dir", type=Path, help="Destination directory (default: <project>/analysis)")
+    reconstruct.add_argument("--json", action="store_true", help="Print a JSON receipt")
+
     validate = subparsers.add_parser("validate", help="Validate a project directory")
     validate.add_argument("project_path", help="Project directory")
+
+    commands = subparsers.add_parser(
+        "next-commands",
+        help="Print read-only command examples for the selected stage",
+        description="List command forms only. Follow the selected route's gates before running any tool.",
+    )
+    commands.add_argument("project_path", type=Path, help="Project directory")
+    commands.add_argument("--stage", choices=COMMAND_STAGES, default="all")
+
+    quick_verify.add_arguments(subparsers.add_parser(
+        "quick-verify", help="Check and stage a verified Quick or Guided Mode draft without publishing",
+    ))
 
     info = subparsers.add_parser("info", help="Print project metadata")
     info.add_argument("project_path", help="Project directory")
@@ -1483,11 +1573,11 @@ def main(argv: list[str] | None = None) -> int:
             print("Next:")
             if args.quick_generate:
                 print("1. Generate SVG files into svg_output/")
-                print("2. Run the Quick Generate final checker and exporter")
+                print("2. Run quick-verify to check and stage the Quick Mode draft")
                 profile = "quick"
             else:
                 print("1. Put source files into sources/ (or use import-sources)")
-                print("2. Save your design spec to the project root")
+                print("2. In Guided Mode, save design_spec.md, then run compile-lock and validate after any review")
                 print("3. Generate SVG files into svg_output/")
                 profile = "default"
             try:
@@ -1506,7 +1596,18 @@ def main(argv: list[str] | None = None) -> int:
                     f"[WARN] Workflow audit unavailable: {exc}",
                     file=sys.stderr,
                 )
+            print(next_commands_hint(project_path, "author" if args.quick_generate else "strategy"))
             return 0
+
+        if args.command == "next-commands":
+            if not args.project_path.is_dir():
+                print(f"[ERROR] Project directory does not exist: {args.project_path}", file=sys.stderr)
+                return 1
+            print(next_commands(args.project_path, args.stage))
+            return 0
+
+        if args.command == "quick-verify":
+            return quick_verify.run(args)
 
         if args.command == "import-sources":
             summary = manager.import_sources(
@@ -1568,6 +1669,37 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[OK] Execution lock scaffold created: {artifact_path}")
             return 0
 
+        if args.command in {"compile-lock", "reconstruct-spec", "inspect-reference"}:
+            try:
+                if args.command == "inspect-reference":
+                    from .reference_decks import format_inspection, inspect_references
+
+                    receipt = inspect_references(args.project_path, args.references, skip_preview=args.skip_preview)
+                elif args.command == "reconstruct-spec":
+                    from .reconstruct_spec import reconstruct_spec
+
+                    receipt = reconstruct_spec(args.project_path, args.output_dir)
+                else:
+                    from .compile_lock import compile_lock
+
+                    receipt = compile_lock(args.project_path)
+            except (ValueError, OSError, RuntimeError) as exc:
+                if args.json:
+                    print(json.dumps({"error": str(exc)}, ensure_ascii=False))
+                else:
+                    print(f"[ERROR] {exc}", file=sys.stderr)
+                return 1
+            if args.json:
+                print(json.dumps(receipt, ensure_ascii=False))
+            elif args.command == "inspect-reference":
+                print(format_inspection(receipt))
+            elif args.command == "reconstruct-spec":
+                print(f"[OK] {receipt['path']} ({receipt['page_count']} slides)")
+            else:
+                print(f"[OK] {receipt['path']} locked=[{', '.join(receipt['locked'])}] "
+                      f"unrestricted=[{', '.join(receipt['unrestricted'])}]")
+            return 0
+
         if args.command == "validate":
             project_path = args.project_path
             is_valid, errors, warnings = manager.validate_project(project_path)
@@ -1591,8 +1723,9 @@ def main(argv: list[str] | None = None) -> int:
                 print("\n[OK] Project structure is valid, with warnings.")
             else:
                 print("\n[ERROR] Project structure is invalid.")
-                return 1
-            return 0
+            if Path(project_path).is_dir():
+                print(next_commands_hint(project_path))
+            return 0 if is_valid else 1
 
         if args.command == "info":
             project_path = args.project_path

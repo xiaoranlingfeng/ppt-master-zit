@@ -47,6 +47,7 @@ from _batch import run_path_batch  # noqa: E402
 from _conversion_profile import write_conversion_profile_best_effort  # noqa: E402
 from _markdown_text import escape_markdown_text  # noqa: E402
 from _omml_latex import _local_name, _omml_to_latex  # noqa: E402
+from pptx_ooxml.chart_read import _cache_values  # noqa: E402
 from pptx_ooxml.diagram_read import (  # noqa: E402
     read_smartart_diagrams,
     smartart_to_markdown,
@@ -577,7 +578,24 @@ def text_frame_to_markdown(
     paragraphs = []
     counters = {}
     previous_list = False
-    number_jump = False
+    list_run_start: int | None = None
+    list_run_jump = False
+
+    def _flush_list_run() -> None:
+        nonlocal list_run_start, list_run_jump
+        if list_run_jump and list_run_start is not None:
+            # Markdown renderers renumber jumps/restarts. Literal labels retain
+            # each source number even when native list semantics cannot map.
+            for idx in range(list_run_start, len(paragraphs)):
+                paragraphs[idx] = re.sub(
+                    r"^(\s*\d+)([.)]) ",
+                    r"\1\\\2 ",
+                    paragraphs[idx],
+                    flags=re.M,
+                )
+        list_run_start = None
+        list_run_jump = False
+
     style_shape = shape if shape is not None else getattr(text_frame, "_parent", None)
     for paragraph in visible_paragraphs:
         text = _escape_readback_control_lines(
@@ -605,12 +623,13 @@ def text_frame_to_markdown(
             else:
                 number = previous[1] + 1 if previous and previous[0] == scheme else 1
             if previous and previous[0] == scheme and number != previous[1] + 1:
-                number_jump = True
+                list_run_jump = True
             counters[level] = (scheme, number)
             marker = _numbered_marker(number, scheme)
         else:
             marker = "-"
             if kind == "buNone":
+                _flush_list_run()
                 counters.clear()
         if paragraphs:
             literal_numbered = bool(re.match(r"^\d+[.)]\s", text))
@@ -618,18 +637,16 @@ def text_frame_to_markdown(
             paragraphs.append("\n" if (list_like and previous_list) or
                               (literal_numbered and previous_numbered) else "\n\n")
         if list_like:
+            if list_run_start is None:
+                list_run_start = len(paragraphs)
             indent = "  " * max(paragraph.level, 0)
             paragraphs.append(f"{indent}{marker} {text}")
         else:
             paragraphs.append(text)
         previous_list = list_like
 
-    markdown = "".join(paragraphs)
-    if number_jump:
-        # Markdown renderers renumber jumps/restarts. Literal labels retain
-        # each source number even when native list semantics cannot map.
-        markdown = re.sub(r"^(\s*)(\d+)\. ", r"\1\2\\. ", markdown, flags=re.M)
-    return markdown
+    _flush_list_run()
+    return "".join(paragraphs)
 
 
 def table_to_markdown(table: object, shape: object = None) -> str:
@@ -678,8 +695,11 @@ def _format_chart_value(value: object) -> str:
 def _chart_title_text(chart: object) -> str:
     """Return the chart's own visible title text, if it has one."""
     try:
-        if chart.has_title and chart.chart_title.has_text_frame:
-            return chart.chart_title.text_frame.text
+        if chart.has_title:
+            title = chart.chart_title
+            if title.has_text_frame:
+                return title.text_frame.text
+            return "\n".join(str(v) for v in _cache_values(title._element.find(qn("c:tx"))) if v is not None)
     except (ValueError, AttributeError, KeyError):
         pass
     return ""
@@ -700,10 +720,9 @@ def _chart_header(chart: object, name: str) -> tuple[str, str]:
     except (ValueError, AttributeError, KeyError):
         chart_type = ""
     raw_name = "" if name is None else str(name)
-    chart_name = (
-        normalize_text(_chart_title_text(chart) or raw_name).replace("\n", " ")
-        or "Chart"
-    )
+    title_text = normalize_text(_chart_title_text(chart)).replace("\n", " ")
+    fallback_name = normalize_text(raw_name).replace("\n", " ")
+    chart_name = escape_markdown_text(title_text or fallback_name or "Chart")
     header = f"> [Chart] {chart_name}" + (f" — {chart_type}" if chart_type else "")
     return header, chart_type
 

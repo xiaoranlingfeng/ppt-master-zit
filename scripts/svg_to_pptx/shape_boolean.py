@@ -27,6 +27,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping, Sequence
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
@@ -34,10 +35,14 @@ from xml.etree import ElementTree as ET
 from pptx_to_svg.emu_units import Xfrm
 from pptx_to_svg.preset_authoring import (
     authored_preset_encoding,
+    render_clip_path_fragment,
+    render_preset_shape_fragment,
     validate_authored_preset_group,
 )
 from pptx_to_svg.preset_registry_to_svg import render_preset_geometry
+from pptx_to_svg.preset_shorthand import reject_preset_shorthands
 from pptx_to_svg.preset_svg_markup import attrs_to_xml
+from svg_xml import is_svg_element, reject_boolean_stubs
 
 from .drawingml.context import AffineMatrix, IDENTITY_MATRIX
 from .drawingml.paths import (
@@ -45,17 +50,21 @@ from .drawingml.paths import (
     normalize_path_commands,
     parse_svg_path,
     parse_svg_points,
+    path_commands_to_pathops as _commands_to_pathops,
     svg_path_to_absolute,
     transform_path_commands,
 )
 from .drawingml.utils import (
     format_project_geometry_length,
+    format_project_stroke_miterlimit,
     matrix_multiply,
     parse_inline_style,
     parse_opacity,
     parse_project_geometry_length,
+    parse_project_paint,
     parse_project_stroke_dasharray,
     parse_project_stroke_enum,
+    parse_project_stroke_miterlimit,
     parse_transform_matrix,
 )
 
@@ -64,8 +73,10 @@ BOOLEAN_OPERATIONS = frozenset({
     "combine",
     "fragment",
     "intersect",
+    "partition",
     "subtract",
     "union",
+    "xor",
 })
 
 _BOOLEAN_TAGS = frozenset({"circle", "ellipse", "path", "polygon", "rect"})
@@ -74,6 +85,7 @@ _DEFINITION_TAGS = frozenset({
     "defs",
     "marker",
     "mask",
+    "metadata",
     "pattern",
     "symbol",
 })
@@ -81,6 +93,7 @@ _ID_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.:-]*")
 _STYLE_OVERRIDE_ATTRS = (
     "fill",
     "fill-opacity",
+    "fill-rule",
     "opacity",
     "stroke",
     "stroke-dasharray",
@@ -88,6 +101,7 @@ _STYLE_OVERRIDE_ATTRS = (
     "stroke-opacity",
     "stroke-linecap",
     "stroke-linejoin",
+    "stroke-miterlimit",
 )
 _PRESENTATION_ATTRS = (
     *_STYLE_OVERRIDE_ATTRS,
@@ -110,6 +124,20 @@ _RESULT_PRECISION = 6
 _BEZIER_QUARTER_K = 0.5522847498307936
 
 
+def _normalize_operation(operation: str, *, exclude_cutters: bool = False) -> str:
+    if not isinstance(operation, str):
+        raise ValueError("Shape Boolean operation must be a string")
+    normalized = operation.strip().lower()
+    if normalized not in BOOLEAN_OPERATIONS:
+        allowed = ", ".join(sorted(BOOLEAN_OPERATIONS))
+        raise ValueError(f"Unsupported shape Boolean operation {operation!r}; use {allowed}")
+    if not isinstance(exclude_cutters, bool):
+        raise ValueError("exclude_cutters must be a boolean")
+    if exclude_cutters and normalized != "partition":
+        raise ValueError("exclude_cutters is supported only with operation='partition'")
+    return normalized
+
+
 def render_boolean_svg_fragments(
     svg_file: str | Path,
     *,
@@ -118,37 +146,740 @@ def render_boolean_svg_fragments(
     output_id: str,
     style: Mapping[str, str] | None = None,
     font_dirs: Sequence[str | Path] = (),
+    exclude_cutters: bool = False,
+    as_clip_path: bool = False,
 ) -> str:
     """Return canonical SVG path fragments for one merge-shapes operation.
 
     The first source is the primary shape: subtract removes all later sources
-    from it, and every result inherits its effective presentation attributes.
+    from it, partition slices only the primary shape using later sources as
+    cutters, and every result inherits its effective presentation attributes.
     All transforms are baked into SVG-root coordinates, so callers insert the
     result at the original z-order under the final semantic or structured
-    parent, never under the old transformed ancestor. Fragment returns
-    top-to-bottom, left-to-right sibling paths named ``<output_id>-1`` onward;
-    every other operation returns one path named exactly ``output_id``.
+    parent, never under the old transformed ancestor. Fragment and partition
+    return top-to-bottom, left-to-right sibling paths named ``<output_id>-1``
+    onward; every other operation returns one path named exactly ``output_id``.
     """
-    if not isinstance(operation, str):
-        raise ValueError("Shape Boolean operation must be a string")
-    normalized_operation = operation.strip().lower()
-    if normalized_operation not in BOOLEAN_OPERATIONS:
-        allowed = ", ".join(sorted(BOOLEAN_OPERATIONS))
-        raise ValueError(
-            f"Unsupported shape Boolean operation {operation!r}; use {allowed}"
-        )
+    normalized_operation = _normalize_operation(operation, exclude_cutters=exclude_cutters)
+    if not isinstance(as_clip_path, bool):
+        raise ValueError("as_clip_path must be a boolean")
     source_id_list = _validate_source_ids(source_ids)
     _validate_output_id(output_id)
     style_overrides = _validate_style_overrides(style)
+    if as_clip_path and style_overrides:
+        raise ValueError(
+            "--as-clip-path emits geometry only and cannot be combined with "
+            "style overrides: " + ", ".join(sorted(style_overrides))
+        )
 
     source_path = Path(svg_file)
     try:
         root = ET.parse(source_path).getroot()
     except ET.ParseError as exc:
         raise ValueError(f"Cannot parse SVG {source_path}: {exc}") from exc
-    if _local_name(root.tag) != "svg":
-        raise ValueError(f"Shape Boolean source must have an SVG root: {source_path}")
-    if any(_local_name(element.tag) == "style" for element in root.iter()):
+    return _render_boolean_from_root(
+        root,
+        operation=normalized_operation,
+        source_id_list=source_id_list,
+        output_id=output_id,
+        style_overrides=style_overrides,
+        font_dirs=font_dirs,
+        source_label=str(source_path),
+        exclude_cutters=exclude_cutters,
+        as_clip_path=as_clip_path,
+    )
+
+
+def render_boolean_svg_fragments_from_xml(
+    svg_xml: str,
+    *,
+    operation: str,
+    source_ids: Sequence[str],
+    output_id: str,
+    style: Mapping[str, str] | None = None,
+    font_dirs: Sequence[str | Path] = (),
+    exclude_cutters: bool = False,
+    piece_fills: Sequence[str] | None = None,
+    as_clip_path: bool = False,
+) -> str:
+    """Return canonical SVG path fragments from an in-memory SVG XML string."""
+    normalized_operation = _normalize_operation(operation, exclude_cutters=exclude_cutters)
+    if not isinstance(as_clip_path, bool):
+        raise ValueError("as_clip_path must be a boolean")
+    source_id_list = _validate_source_ids(source_ids)
+    _validate_output_id(output_id)
+    style_overrides = _validate_style_overrides(style)
+    if as_clip_path and (style_overrides or piece_fills):
+        raise ValueError(
+            "--as-clip-path emits geometry only and cannot be combined with "
+            "paint or style overrides"
+        )
+    try:
+        root = ET.fromstring(svg_xml)
+    except ET.ParseError as exc:
+        raise ValueError(f"Cannot parse SVG XML: {exc}") from exc
+    return _render_boolean_from_root(
+        root,
+        operation=normalized_operation,
+        source_id_list=source_id_list,
+        output_id=output_id,
+        style_overrides=style_overrides,
+        font_dirs=font_dirs,
+        source_label="<stdin>",
+        exclude_cutters=exclude_cutters,
+        piece_fills=piece_fills,
+        as_clip_path=as_clip_path,
+    )
+
+
+_SPEC_STYLE_MAP = {attr.replace("-", "_"): attr for attr in _STYLE_OVERRIDE_ATTRS}
+_SPEC_ITEM_FIELDS = frozenset({
+    "operation",
+    "id",
+    "operands",
+    "exclude_cutters",
+    "as_clip_path",
+    "fills",
+    *_SPEC_STYLE_MAP,
+    "font_dirs",
+})
+_SPEC_WRAPPER_FIELDS = frozenset({"shared", "items"})
+
+
+_OPERAND_ALLOWED_FIELDS: dict[str, frozenset[str]] = {
+    "rect": frozenset({"type", "frame", "x", "y", "width", "height", "rx", "ry", "rotate", "transform"}),
+    "circle": frozenset({"type", "cx", "cy", "r", "rotate", "transform"}),
+    "ellipse": frozenset({"type", "cx", "cy", "rx", "ry", "rotate", "transform"}),
+    "polygon": frozenset({"type", "points", "rotate", "transform"}),
+    "path": frozenset({"type", "d", "rotate", "transform"}),
+    "preset": frozenset({"type", "preset", "frame", "adjustments", "rotate", "transform"}),
+    "text": frozenset({
+        "type", "text", "x", "y", "font_size",
+        "font_family", "font_weight", "font_style",
+        "text_anchor", "letter_spacing", "rotate", "transform",
+    }),
+}
+
+
+def _require_finite_number(value: Any, *, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        raise ValueError(f"{label} must be a finite number")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{label} must be a finite number")
+    return result
+
+
+def _validate_spec_style(
+    raw_item: Mapping[str, Any],
+    *,
+    label: str,
+    normalized_operation: str,
+) -> tuple[dict[str, str], list[str] | None]:
+    """Validate render-spec style attributes strictly against project contracts."""
+    piece_fills: list[str] | None = None
+    raw_fills = raw_item.get("fills")
+    if raw_fills is not None:
+        if normalized_operation not in {"fragment", "partition"}:
+            raise ValueError(
+                f"{label}.fills is supported only with operation='fragment' or 'partition'"
+            )
+        if not isinstance(raw_fills, list) or not raw_fills:
+            raise ValueError(f"{label}.fills must be a non-empty JSON array of paints")
+        piece_fills = []
+        for idx, entry in enumerate(raw_fills):
+            if not isinstance(entry, str) or not entry.strip():
+                raise ValueError(
+                    f"{label}.fills[{idx}] must be a non-empty paint string"
+                )
+            text = entry.strip()
+            parse_project_paint(text, "fill")
+            piece_fills.append(text)
+
+    if "fill" not in raw_item and "stroke" not in raw_item and piece_fills is None:
+        raise ValueError(
+            f"{label} must specify explicit fill, fills, and/or stroke paint"
+        )
+    style: dict[str, str] = {}
+    for field_name, attr_name in _SPEC_STYLE_MAP.items():
+        if field_name not in raw_item or raw_item[field_name] is None:
+            continue
+        raw_val = raw_item[field_name]
+        if attr_name in ("fill", "stroke"):
+            if not isinstance(raw_val, str) or not raw_val.strip():
+                raise ValueError(f"{label}.{field_name} must be a non-empty string")
+            text = raw_val.strip()
+            parse_project_paint(text, attr_name)
+            style[attr_name] = text
+        elif attr_name == "fill-rule":
+            if raw_val not in ("nonzero", "evenodd"):
+                raise ValueError(f"{label}.fill_rule must be nonzero or evenodd")
+            style[attr_name] = raw_val
+        elif attr_name in ("fill-opacity", "stroke-opacity", "opacity"):
+            num = _require_finite_number(raw_val, label=f"{label}.{field_name}")
+            if not 0.0 <= num <= 1.0:
+                raise ValueError(
+                    f"{label}.{field_name} must be between 0 and 1"
+                )
+            style[attr_name] = _format_number(num)
+        elif attr_name == "stroke-width":
+            num = _require_finite_number(raw_val, label=f"{label}.{field_name}")
+            if num < 0.0:
+                raise ValueError(
+                    f"{label}.{field_name} must be non-negative"
+                )
+            style[attr_name] = _format_number(num)
+        elif attr_name == "stroke-dasharray":
+            if not isinstance(raw_val, str) or not raw_val.strip():
+                raise ValueError(f"{label}.{field_name} must be a non-empty string")
+            text = raw_val.strip()
+            parse_project_stroke_dasharray(text)
+            style[attr_name] = text
+        elif attr_name in ("stroke-linecap", "stroke-linejoin"):
+            if not isinstance(raw_val, str):
+                raise ValueError(f"{label}.{field_name} must be a string")
+            style[attr_name] = parse_project_stroke_enum(attr_name, raw_val)
+        elif attr_name == "stroke-miterlimit":
+            if isinstance(raw_val, bool) or not isinstance(raw_val, (str, int, float, Decimal)):
+                raise ValueError(f"{label}.{field_name} must be a number >= 1")
+            style[attr_name] = str(raw_val)
+
+    if piece_fills is not None and "fill" not in style:
+        style["fill"] = piece_fills[0]
+    style.setdefault("fill", "none")
+    style.setdefault("stroke", "none")
+    fill_opacity = float(style.get("fill-opacity", "1"))
+    stroke_visible = (
+        style["stroke"].lower() not in {"none", "transparent"}
+        and float(style.get("stroke-opacity", "1")) > 0.0
+        and float(style.get("stroke-width", "1")) > 0.0
+    )
+    if float(style.get("opacity", "1")) <= 0.0:
+        raise ValueError(
+            f"{label} requires at least one non-transparent visible fill or stroke"
+        )
+    if piece_fills is not None:
+        if not stroke_visible and any(
+            entry.lower() in {"none", "transparent"} or fill_opacity <= 0.0
+            for entry in piece_fills
+        ):
+            raise ValueError(
+                f"{label}.fills entries must be visible when stroke is none"
+            )
+    else:
+        fill_visible = (
+            style["fill"].lower() not in {"none", "transparent"}
+            and fill_opacity > 0.0
+        )
+        if not fill_visible and not stroke_visible:
+            raise ValueError(
+                f"{label} requires at least one non-transparent visible fill or stroke"
+            )
+    return style, piece_fills
+
+
+def _resolve_shared_operand(
+    operand: Any,
+    shared_operands: Mapping[str, Mapping[str, Any]],
+    *,
+    label: str,
+) -> Any:
+    if not isinstance(operand, Mapping) or "$ref" not in operand:
+        return operand
+    ref_name = operand["$ref"]
+    if not isinstance(ref_name, str) or not ref_name.strip():
+        raise ValueError(f"{label}.$ref must be a non-empty string")
+    if ref_name not in shared_operands:
+        raise ValueError(
+            f"{label} references unknown shared operand {ref_name!r}"
+        )
+    resolved = dict(shared_operands[ref_name])
+    for key, value in operand.items():
+        if key != "$ref":
+            resolved[key] = value
+    return resolved
+
+
+def _spec_svg(
+    operands: Sequence[Mapping[str, Any]],
+    shared: Mapping[str, Mapping[str, Any]],
+    label: str,
+) -> tuple[str, list[str]]:
+    """Build the same isolated operand document for specs and procedural drafts."""
+    if not isinstance(operands, Sequence) or isinstance(operands, (str, bytes)) or len(operands) < 2:
+        raise ValueError(f"{label}.operands must contain at least two shapes")
+    markup, ids = [], []
+    for index, raw in enumerate(operands):
+        field = f"{label}.operands[{index}]"
+        operand = _resolve_shared_operand(raw, shared, label=field)
+        key = f"__bool_op_{index}"
+        ids.append(key)
+        markup.append(_operand_dict_to_svg(operand, key, label=field))
+    return '<svg xmlns="http://www.w3.org/2000/svg">' + "".join(markup) + "</svg>", ids
+
+
+def boolean_path_data(
+    operation: str, operands: Sequence[dict], *, exclude_cutters: bool = False,
+) -> list[str]:
+    """Compute local path data without allocating output IDs or prescribing paint."""
+    operation = _normalize_operation(operation, exclude_cutters=exclude_cutters)
+    source, _ = _spec_svg(operands, {}, "boolean")
+    root = ET.fromstring(source)
+    pathops = _load_pathops()
+    results = _result_paths(
+        operation, list(root), {node: root for node in root}, pathops, exclude_cutters=exclude_cutters,
+    )
+    return [_pathops_to_svg_path(path, pathops) for path in results]
+
+
+def render_boolean_spec_fragments(
+    spec_or_items: Mapping[str, Any] | Sequence[Mapping[str, Any]],
+    *,
+    font_dirs: Sequence[str | Path] = (),
+    as_clip_path: bool = False,
+) -> str:
+    """Render one or more inline JSON Boolean specs directly to SVG paths."""
+    shared_operands: dict[str, Mapping[str, Any]] = {}
+    if isinstance(spec_or_items, Mapping):
+        if "items" in spec_or_items or "shared" in spec_or_items:
+            unknown_top = sorted(set(spec_or_items) - _SPEC_WRAPPER_FIELDS)
+            if unknown_top:
+                raise ValueError(
+                    "Boolean spec wrapper has unsupported fields: "
+                    + ", ".join(unknown_top)
+                )
+            raw_items = spec_or_items.get("items")
+            if (
+                not isinstance(raw_items, Sequence)
+                or isinstance(raw_items, (str, bytes))
+                or not raw_items
+            ):
+                raise ValueError("Boolean spec wrapper 'items' must be a non-empty array")
+            raw_shared = spec_or_items.get("shared")
+            if raw_shared is not None:
+                if not isinstance(raw_shared, Mapping):
+                    raise ValueError("Boolean spec wrapper 'shared' must be a JSON object")
+                for ref_key, ref_obj in raw_shared.items():
+                    if not isinstance(ref_key, str) or not ref_key.strip():
+                        raise ValueError("Boolean spec 'shared' keys must be non-empty strings")
+                    if not isinstance(ref_obj, Mapping):
+                        raise ValueError(
+                            f"shared.{ref_key} must be a JSON operand object"
+                        )
+                    if "$ref" in ref_obj:
+                        raise ValueError(
+                            f"shared.{ref_key} cannot nest '$ref'"
+                        )
+                    shared_operands[ref_key] = ref_obj
+            items: Sequence[Any] = raw_items
+        else:
+            items = (spec_or_items,)
+    elif isinstance(spec_or_items, Sequence) and not isinstance(
+        spec_or_items, (str, bytes)
+    ):
+        if not spec_or_items:
+            raise ValueError("Boolean spec array must not be empty")
+        items = spec_or_items
+    else:
+        raise ValueError("Boolean spec must be a JSON object or non-empty array")
+
+    fragments: list[str] = []
+    emitted_ids: set[str] = set()
+    for index, raw_item in enumerate(items):
+        label = f"specs[{index}]" if len(items) > 1 else "spec"
+        if not isinstance(raw_item, Mapping):
+            raise ValueError(f"{label} must be a JSON object")
+        unknown = sorted(set(raw_item) - _SPEC_ITEM_FIELDS)
+        if unknown:
+            raise ValueError(
+                f"{label} has unsupported fields: {', '.join(unknown)}"
+            )
+        missing = [
+            key for key in ("operation", "id", "operands")
+            if key not in raw_item
+        ]
+        if missing:
+            raise ValueError(f"{label} is missing: {', '.join(missing)}")
+
+        try:
+            normalized_op = _normalize_operation(raw_item["operation"])
+        except ValueError as exc:
+            raise ValueError(f"{label}.operation: {exc}") from exc
+
+        raw_exclude = raw_item.get("exclude_cutters", False)
+        if not isinstance(raw_exclude, bool):
+            raise ValueError(f"{label}.exclude_cutters must be a boolean")
+        if raw_exclude and normalized_op != "partition":
+            raise ValueError(
+                f"{label}.exclude_cutters is supported only with operation='partition'"
+            )
+
+        raw_id = raw_item["id"]
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise ValueError(f"{label}.id must be a non-empty string")
+        output_id = raw_id
+        _validate_output_id(output_id)
+
+        svg_xml, source_ids = _spec_svg(raw_item["operands"], shared_operands, label)
+
+        item_clip_path = raw_item.get("as_clip_path", as_clip_path)
+        if not isinstance(item_clip_path, bool):
+            raise ValueError(f"{label}.as_clip_path must be a boolean")
+        if item_clip_path:
+            paint_fields = [
+                key for key in ("fills", *_SPEC_STYLE_MAP)
+                if raw_item.get(key) is not None
+            ]
+            if paint_fields:
+                raise ValueError(
+                    f"{label} with as_clip_path=true emits geometry only and "
+                    "cannot specify paint/style fields: "
+                    + ", ".join(sorted(paint_fields))
+                )
+            style: dict[str, str] = {}
+            piece_fills: list[str] | None = None
+        else:
+            style, piece_fills = _validate_spec_style(
+                raw_item,
+                label=label,
+                normalized_operation=normalized_op,
+            )
+
+        item_font_dirs: list[str | Path] = list(font_dirs)
+        raw_font_dirs = raw_item.get("font_dirs")
+        if raw_font_dirs is not None:
+            if not isinstance(raw_font_dirs, list) or not all(
+                isinstance(entry, str) for entry in raw_font_dirs
+            ):
+                raise ValueError(f"{label}.font_dirs must be a list of paths")
+            item_font_dirs.extend(Path(entry) for entry in raw_font_dirs)
+
+        fragment_text = render_boolean_svg_fragments_from_xml(
+            svg_xml,
+            operation=normalized_op,
+            source_ids=source_ids,
+            output_id=output_id,
+            style=style,
+            font_dirs=item_font_dirs,
+            exclude_cutters=raw_exclude,
+            piece_fills=piece_fills,
+            as_clip_path=item_clip_path,
+        )
+        wrapper = ET.fromstring(
+            f'<svg xmlns="http://www.w3.org/2000/svg">{fragment_text}</svg>'
+        )
+        for child in list(wrapper):
+            child_id = child.get("id")
+            if child_id in emitted_ids:
+                raise ValueError(
+                    f"{label} produces duplicate output id {child_id!r} in batch"
+                )
+            if child_id:
+                emitted_ids.add(child_id)
+        fragments.append(fragment_text)
+    return "\n".join(fragments)
+
+
+def _center_rotate_transform(
+    rotate_deg: float | None,
+    cx: float,
+    cy: float,
+) -> str | None:
+    if rotate_deg is None or rotate_deg == 0.0:
+        return None
+    return (
+        f"rotate({_format_number(rotate_deg)} "
+        f"{_format_number(cx)} {_format_number(cy)})"
+    )
+
+
+def _operand_dict_to_svg(
+    operand: Any,
+    element_id: str,
+    *,
+    label: str,
+) -> str:
+    """Serialize one inline JSON operand into a valid SVG shape element."""
+    if not isinstance(operand, Mapping):
+        raise ValueError(f"{label} must be a JSON object")
+    raw_kind = operand.get("type")
+    if not isinstance(raw_kind, str) or not raw_kind.strip():
+        raise ValueError(f"{label} requires a string 'type' field")
+    kind = raw_kind.strip().lower()
+    allowed_fields = _OPERAND_ALLOWED_FIELDS.get(kind)
+    if allowed_fields is None:
+        raise ValueError(
+            f"{label} has unsupported operand type {kind!r}; use rect, circle, "
+            "ellipse, polygon, path, preset, or text"
+        )
+    unknown_fields = sorted(set(operand) - allowed_fields)
+    if unknown_fields:
+        raise ValueError(
+            f"{label} ({kind}) has unsupported field(s): {', '.join(unknown_fields)}"
+        )
+
+    base_attrs: dict[str, str] = {
+        "id": element_id,
+        "fill": "#000000",
+        "stroke": "none",
+    }
+    transform = operand.get("transform")
+    raw_rotate = operand.get("rotate")
+    if transform is not None and raw_rotate is not None:
+        raise ValueError(
+            f"{label} cannot combine 'rotate' and 'transform'; use one or the other"
+        )
+    rotate_deg: float | None = None
+    if raw_rotate is not None:
+        rotate_deg = _require_finite_number(raw_rotate, label=f"{label}.rotate")
+    if transform is not None:
+        if not isinstance(transform, str) or not transform.strip():
+            raise ValueError(f"{label}.transform must be a non-empty string")
+        base_attrs["transform"] = transform
+
+    if kind == "rect":
+        if "frame" in operand:
+            frame = operand["frame"]
+            if not isinstance(frame, (list, tuple)) or len(frame) != 4:
+                raise ValueError(f"{label}.frame must be [x, y, width, height]")
+            x, y, width, height = (
+                _require_finite_number(frame[idx], label=f"{label}.frame[{idx}]")
+                for idx in range(4)
+            )
+        else:
+            missing = [
+                k for k in ("x", "y", "width", "height") if k not in operand
+            ]
+            if missing:
+                raise ValueError(
+                    f"{label} rect requires frame or {', '.join(missing)}"
+                )
+            x = _require_finite_number(operand["x"], label=f"{label}.x")
+            y = _require_finite_number(operand["y"], label=f"{label}.y")
+            width = _require_finite_number(operand["width"], label=f"{label}.width")
+            height = _require_finite_number(operand["height"], label=f"{label}.height")
+        rot_attr = _center_rotate_transform(rotate_deg, x + width / 2.0, y + height / 2.0)
+        attrs = {
+            **base_attrs,
+            "x": _format_number(x),
+            "y": _format_number(y),
+            "width": _format_number(width),
+            "height": _format_number(height),
+        }
+        if rot_attr is not None:
+            attrs["transform"] = rot_attr
+        for radius in ("rx", "ry"):
+            if operand.get(radius) is not None:
+                rad = _require_finite_number(
+                    operand[radius], label=f"{label}.{radius}"
+                )
+                attrs[radius] = _format_number(rad)
+        return f"<rect{attrs_to_xml(attrs)}/>"
+
+    if kind == "circle":
+        missing = [k for k in ("cx", "cy", "r") if k not in operand]
+        if missing:
+            raise ValueError(f"{label} circle is missing: {', '.join(missing)}")
+        cx = _require_finite_number(operand["cx"], label=f"{label}.cx")
+        cy = _require_finite_number(operand["cy"], label=f"{label}.cy")
+        rot_attr = _center_rotate_transform(rotate_deg, cx, cy)
+        attrs = {
+            **base_attrs,
+            "cx": _format_number(cx),
+            "cy": _format_number(cy),
+            "r": _format_number(_require_finite_number(operand["r"], label=f"{label}.r")),
+        }
+        if rot_attr is not None:
+            attrs["transform"] = rot_attr
+        return f"<circle{attrs_to_xml(attrs)}/>"
+
+    if kind == "ellipse":
+        missing = [k for k in ("cx", "cy", "rx", "ry") if k not in operand]
+        if missing:
+            raise ValueError(f"{label} ellipse is missing: {', '.join(missing)}")
+        cx = _require_finite_number(operand["cx"], label=f"{label}.cx")
+        cy = _require_finite_number(operand["cy"], label=f"{label}.cy")
+        rot_attr = _center_rotate_transform(rotate_deg, cx, cy)
+        attrs = {
+            **base_attrs,
+            "cx": _format_number(cx),
+            "cy": _format_number(cy),
+            "rx": _format_number(_require_finite_number(operand["rx"], label=f"{label}.rx")),
+            "ry": _format_number(_require_finite_number(operand["ry"], label=f"{label}.ry")),
+        }
+        if rot_attr is not None:
+            attrs["transform"] = rot_attr
+        return f"<ellipse{attrs_to_xml(attrs)}/>"
+
+    if kind == "polygon":
+        raw_points = operand.get("points")
+        if raw_points is None:
+            raise ValueError(f"{label} polygon requires 'points'")
+        if isinstance(raw_points, (list, tuple)):
+            parts = []
+            for pt_idx, pt in enumerate(raw_points):
+                if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+                    raise ValueError(
+                        f"{label}.points[{pt_idx}] must be an [x, y] pair"
+                    )
+                px = _require_finite_number(pt[0], label=f"{label}.points[{pt_idx}][0]")
+                py = _require_finite_number(pt[1], label=f"{label}.points[{pt_idx}][1]")
+                parts.append(f"{_format_number(px)},{_format_number(py)}")
+            points_text = " ".join(parts)
+        elif isinstance(raw_points, str) and raw_points.strip():
+            points_text = raw_points
+        else:
+            raise ValueError(f"{label}.points must be a string or [x, y] array")
+        attrs = {**base_attrs, "points": points_text}
+        if rotate_deg is not None and rotate_deg != 0.0:
+            parsed_pts = parse_svg_points(points_text, min_points=3)
+            xs = [pt[0] for pt in parsed_pts]
+            ys = [pt[1] for pt in parsed_pts]
+            rot_attr = _center_rotate_transform(
+                rotate_deg,
+                (min(xs) + max(xs)) / 2.0,
+                (min(ys) + max(ys)) / 2.0,
+            )
+            if rot_attr is not None:
+                attrs["transform"] = rot_attr
+        return f"<polygon{attrs_to_xml(attrs)}/>"
+
+    if kind == "path":
+        d_val = operand.get("d")
+        if not isinstance(d_val, str) or not d_val.strip():
+            raise ValueError(f"{label} path requires non-empty 'd'")
+        attrs = {**base_attrs, "d": d_val}
+        if rotate_deg is not None and rotate_deg != 0.0:
+            commands = normalize_path_commands(
+                svg_path_to_absolute(parse_svg_path(d_val))
+            )
+            _require_closed_commands(commands, label=label)
+            bounds = _commands_to_pathops(commands, _load_pathops()).bounds
+            if bounds is None:
+                raise ValueError(f"{label} path has empty bounds for 'rotate'")
+            rot_attr = _center_rotate_transform(
+                rotate_deg,
+                (bounds[0] + bounds[2]) / 2.0,
+                (bounds[1] + bounds[3]) / 2.0,
+            )
+            if rot_attr is not None:
+                attrs["transform"] = rot_attr
+        return f"<path{attrs_to_xml(attrs)}/>"
+
+    if kind == "preset":
+        preset_name = operand.get("preset")
+        frame = operand.get("frame")
+        if not isinstance(preset_name, str) or not preset_name.strip():
+            raise ValueError(f"{label} preset requires 'preset'")
+        if not isinstance(frame, (list, tuple)) or len(frame) != 4:
+            raise ValueError(f"{label}.frame must be [x, y, width, height]")
+        parsed_frame = tuple(
+            _require_finite_number(frame[idx], label=f"{label}.frame[{idx}]")
+            for idx in range(4)
+        )
+        raw_adj = operand.get("adjustments", {})
+        if not isinstance(raw_adj, Mapping):
+            raise ValueError(f"{label}.adjustments must be a JSON object")
+        try:
+            fragment = render_preset_shape_fragment(
+                preset_name,
+                parsed_frame,
+                adjustments={str(k): v for k, v in raw_adj.items()},
+                element_id=element_id,
+                style={"fill": "#000000", "stroke": "none"},
+                rotate=rotate_deg,
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{label}: {exc}") from exc
+        if transform is not None:
+            group = ET.fromstring(fragment)
+            group.set("transform", transform)
+            return ET.tostring(group, encoding="unicode")
+        return fragment
+
+    if kind == "text":
+        missing = [k for k in ("text", "x", "y", "font_size") if k not in operand]
+        if missing:
+            raise ValueError(f"{label} text is missing: {', '.join(missing)}")
+        raw_text = operand["text"]
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            raise ValueError(f"{label}.text must be a non-empty string")
+        tx = _require_finite_number(operand["x"], label=f"{label}.x")
+        ty = _require_finite_number(operand["y"], label=f"{label}.y")
+        rot_attr = _center_rotate_transform(rotate_deg, tx, ty)
+        text_attrs = {
+            **base_attrs,
+            "x": _format_number(tx),
+            "y": _format_number(ty),
+            "font-size": _format_number(
+                _require_finite_number(operand["font_size"], label=f"{label}.font_size")
+            ),
+        }
+        if rot_attr is not None:
+            text_attrs["transform"] = rot_attr
+        optional_map = {
+            "font_family": "font-family",
+            "font_weight": "font-weight",
+            "font_style": "font-style",
+            "text_anchor": "text-anchor",
+            "letter_spacing": "letter-spacing",
+        }
+        for src_key, svg_attr in optional_map.items():
+            if operand.get(src_key) is not None:
+                val = operand[src_key]
+                if not isinstance(val, (str, int, float)) or isinstance(val, bool):
+                    raise ValueError(f"{label}.{src_key} must be a string or number")
+                text_attrs[svg_attr] = str(val)
+        text_elem = ET.Element("text", text_attrs)
+        text_elem.text = raw_text
+        return ET.tostring(text_elem, encoding="unicode")
+
+    raise ValueError(f"{label} has unsupported operand type {kind!r}")
+
+
+def _result_paths(
+    operation: str,
+    selected: Sequence[ET.Element],
+    parents: Mapping[ET.Element, ET.Element],
+    pathops: Any,
+    *,
+    font_dirs: Sequence[str | Path] = (),
+    exclude_cutters: bool = False,
+) -> list[Any]:
+    operands = [
+        _element_to_pathops(element, parents, pathops, font_dirs=font_dirs)
+        for element in selected
+    ]
+    if operation == "partition":
+        return _partition_paths(operands, pathops, exclude_cutters=exclude_cutters)
+    if operation == "fragment":
+        return _fragment_paths(operands, pathops)
+    result = _merge_paths(operation, operands, pathops)
+    if _path_is_empty(result):
+        raise ValueError(f"Shape Boolean {operation} produced no filled area")
+    return [result]
+
+
+def _render_boolean_from_root(
+    root: ET.Element,
+    *,
+    operation: str,
+    source_id_list: list[str],
+    output_id: str,
+    style_overrides: dict[str, str],
+    font_dirs: Sequence[str | Path],
+    source_label: str,
+    exclude_cutters: bool = False,
+    piece_fills: Sequence[str] | None = None,
+    as_clip_path: bool = False,
+) -> str:
+    if not is_svg_element(root, "svg"):
+        raise ValueError(
+            f"Shape Boolean source must have an SVG root: {source_label}"
+        )
+    reject_boolean_stubs(root, source=source_label)
+    reject_preset_shorthands(root, source=source_label)
+    if any(is_svg_element(elem, "style", root=root) for elem in root.iter()):
         raise ValueError(
             "Shape Boolean does not resolve embedded CSS; use explicit SVG "
             "presentation attributes on the operands"
@@ -172,53 +903,34 @@ def render_boolean_svg_fragments(
         selected.append(element)
 
     pathops = _load_pathops()
-    operands = [
-        _element_to_pathops(
-            element,
-            parents,
-            pathops,
-            font_dirs=font_dirs,
-        )
-        for element in selected
-    ]
+    results = _result_paths(
+        operation, selected, parents, pathops, font_dirs=font_dirs, exclude_cutters=exclude_cutters,
+    )
     inherited_style = _materialize_baked_stroke_style(
         _effective_style(selected[0], parents),
         _combined_transform(_element_chain(selected[0], parents)),
     )
     inherited_style.update(style_overrides)
+    if "stroke-miterlimit" in inherited_style:
+        limit = parse_project_stroke_miterlimit(inherited_style["stroke-miterlimit"])
+        inherited_style["stroke-miterlimit"] = format_project_stroke_miterlimit(limit)
 
-    if normalized_operation == "fragment":
-        results = _fragment_paths(operands, pathops)
-        fragments: list[str] = []
-        for index, result in enumerate(results, start=1):
-            result_id = f"{output_id}-{index}"
-            _validate_result_id_collision(
-                result_id,
-                elements_by_id,
-                source_id_list,
-            )
-            fragments.append(
-                _serialize_result_path(
-                    result,
-                    result_id,
-                    inherited_style,
-                    pathops,
-                )
-            )
-        return "\n".join(fragments)
-
-    result = _merge_paths(normalized_operation, operands, pathops)
-    if _path_is_empty(result):
-        raise ValueError(
-            f"Shape Boolean {normalized_operation} produced no filled area"
-        )
-    _validate_result_id_collision(output_id, elements_by_id, source_id_list)
-    return _serialize_result_path(
-        result,
-        output_id,
-        inherited_style,
-        pathops,
-    )
+    pieces = operation in {"fragment", "partition"}
+    fragments = []
+    for index, result in enumerate(results):
+        result_id = f"{output_id}-{index + 1}" if pieces else output_id
+        _validate_result_id_collision(result_id, elements_by_id, source_id_list)
+        if as_clip_path:
+            label = f"boolean {operation} piece" if pieces else f"boolean {operation}"
+            fragments.append(_serialize_result_clip_path(
+                result, result_id, pathops, source_label=f"{label} {result_id!r}",
+            ))
+        else:
+            style = inherited_style
+            if pieces and piece_fills:
+                style = {**style, "fill": piece_fills[index % len(piece_fills)]}
+            fragments.append(_serialize_result_path(result, result_id, style, pathops))
+    return "\n".join(fragments)
 
 
 def _validate_source_ids(source_ids: Sequence[str]) -> list[str]:
@@ -387,6 +1099,11 @@ def _validate_source_location(
         raise ValueError(
             f"Shape Boolean source {_element_label(element)} is inside "
             f"<{_local_name(definition_ancestor.tag)}>"
+        )
+    if any(not is_svg_element(node, root=chain[0]) for node in chain):
+        raise ValueError(
+            f"Shape Boolean source {_element_label(element)} or its ancestor "
+            "is outside the SVG namespace; select SVG geometry on the slide"
         )
     nested_svg_count = sum(
         1 for ancestor in chain if _local_name(ancestor.tag) == "svg"
@@ -941,28 +1658,6 @@ def _require_closed_commands(
         raise ValueError(f"{label} has no drawable closed contour")
 
 
-def _commands_to_pathops(
-    commands: Sequence[PathCommand],
-    pathops: Any,
-) -> Any:
-    result = pathops.Path(fillType=pathops.FillType.WINDING)
-    for command in commands:
-        args = command.args
-        if command.cmd == "M":
-            result.moveTo(args[0], args[1])
-        elif command.cmd == "L":
-            result.lineTo(args[0], args[1])
-        elif command.cmd == "C":
-            result.cubicTo(*args)
-        elif command.cmd == "Z":
-            result.close()
-        else:
-            raise AssertionError(
-                f"Unexpected normalized path command: {command.cmd}"
-            )
-    return result
-
-
 def _merge_paths(
     operation: str,
     operands: Sequence[Any],
@@ -970,6 +1665,7 @@ def _merge_paths(
 ) -> Any:
     operator_by_name = {
         "combine": pathops.PathOp.XOR,
+        "xor": pathops.PathOp.XOR,
         "intersect": pathops.PathOp.INTERSECTION,
         "subtract": pathops.PathOp.DIFFERENCE,
         "union": pathops.PathOp.UNION,
@@ -1073,6 +1769,62 @@ def _fragment_paths(
     ]
     if not components:
         raise ValueError("Shape Boolean fragment produced no filled area")
+    components.sort(key=_path_sort_key)
+    return components
+
+
+def _partition_paths(
+    operands: Sequence[Any],
+    pathops: Any,
+    *,
+    exclude_cutters: bool = False,
+) -> list[Any]:
+    """Slice ``operands[0]`` (subject) with ``operands[1:]`` (cutters), keeping only inside-subject pieces."""
+    subject = operands[0]
+    cutters = operands[1:]
+    if exclude_cutters:
+        remaining = subject
+        for cutter in cutters:
+            remaining = _path_op(
+                remaining,
+                cutter,
+                pathops.PathOp.DIFFERENCE,
+                pathops,
+            )
+            if _path_is_empty(remaining):
+                break
+        pieces = [] if _path_is_empty(remaining) else [remaining]
+    else:
+        pieces = [subject]
+        for cutter in cutters:
+            split_pieces: list[Any] = []
+            for piece in pieces:
+                difference = _path_op(
+                    piece,
+                    cutter,
+                    pathops.PathOp.DIFFERENCE,
+                    pathops,
+                )
+                intersection = _path_op(
+                    piece,
+                    cutter,
+                    pathops.PathOp.INTERSECTION,
+                    pathops,
+                )
+                if not _path_is_empty(difference):
+                    split_pieces.append(difference)
+                if not _path_is_empty(intersection):
+                    split_pieces.append(intersection)
+            pieces = split_pieces
+
+    components = [
+        component
+        for piece in pieces
+        for component in _connected_components(piece, pathops)
+        if not _path_is_empty(component)
+    ]
+    if not components:
+        raise ValueError("Shape Boolean partition produced no filled area")
     components.sort(key=_path_sort_key)
     return components
 
@@ -1263,6 +2015,21 @@ def _serialize_result_path(
         **style,
     }
     return f"<path{attrs_to_xml(attributes)}/>"
+
+
+def _serialize_result_clip_path(
+    path: Any,
+    result_id: str,
+    pathops: Any,
+    *,
+    source_label: str,
+) -> str:
+    path_data = _pathops_to_svg_path(path, pathops)
+    return render_clip_path_fragment(
+        result_id,
+        path_data,
+        source_label=source_label,
+    )
 
 
 def _pathops_to_svg_path(path: Any, pathops: Any) -> str:
